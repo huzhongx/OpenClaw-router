@@ -1408,8 +1408,8 @@ async function deleteProvider(id) {
 }
 
 // ==================== Models ====================
-// One provider at a time: the page lists the providers, and a provider's
-// models — discovered and configured — are shown only once it is clicked.
+// The page opens on every configured model. Clicking a provider narrows it to
+// that provider's models and shows the models discovered upstream for it.
 async function renderModels() {
   const c = document.getElementById('mainContent');
   c.innerHTML = '<h1>Loading...</h1>';
@@ -1432,13 +1432,14 @@ async function renderModels() {
       <button class="btn primary" onclick="showCreateModelModal()"><i data-lucide="plus" style="width:16px;height:16px"></i> Add Model</button>
     </div></div>
     ${_providerChipsHtml(providers, allModels, discData, selected)}
-    ${selected ? _discSectionHtml(discData, selected) + _modelsTableHtml(allModels.filter(m => m.provider_name === selected)) : _noProviderHintHtml(discData)}
+    ${selected ? _discSectionHtml(discData, selected) + _modelsTableHtml(allModels.filter(m => m.provider_name === selected), 'on ' + selected) : _modelsTableHtml(allModels) + _noProviderHintHtml(discData)}
   `;
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
 function _selectModelsProvider(i) {
-  window._modelsFilterProvider = (window._modelsProviderNames || [])[i] || '';
+  // -1 is the "All" button: every configured model, which is also what the page opens on
+  window._modelsFilterProvider = i < 0 ? '' : ((window._modelsProviderNames || [])[i] || '');
   renderModels();
 }
 
@@ -1455,23 +1456,25 @@ function _providerChipsHtml(providers, allModels, disc, selected) {
   if (!rows.length) return '<div style="font-size:12px;color:var(--text-muted);padding:4px 0 16px">No providers yet. Add one on the Providers page.</div>';
   return `<div class="toolbar" style="align-items:center;margin-bottom:12px">
     <span style="font-size:12px;color:var(--text-muted)">Provider</span>
+    <button class="btn sm${selected ? '' : ' primary'}" onclick="_selectModelsProvider(-1)" title="Every configured model">All <span style="opacity:0.65">(${allModels.length})</span></button>
     ${rows.map((r, i) => `<button class="btn sm${r.name === selected ? ' primary' : ''}" onclick="_selectModelsProvider(${i})" title="${r.added} configured, ${r.fresh} waiting to be confirmed">${esc(r.name)} <span style="opacity:0.65">(${r.added}${r.fresh ? ` · ${r.fresh} new` : ''})</span>${r.inactive ? ' <span style="opacity:0.6">off</span>' : ''}</button>`).join('')}
   </div>`;
 }
 
 function _noProviderHintHtml(disc) {
+  // Shown under the table of all configured models: what the page does, and which providers could not be listed
   const failed = disc ? (disc.providers || []).filter(p => p.error) : [];
   const autoSync = disc ? (disc.auto_sync_hours ? `Automatic sync every ${disc.auto_sync_hours} h.` : 'Automatic sync is off.') : '';
-  return `<div style="font-size:13px;color:var(--text-muted);padding:4px 0 24px;line-height:1.7">
-    Click a provider to see its models. The bracket shows configured models, then models discovered upstream that wait to be confirmed.
+  return `<div style="font-size:13px;color:var(--text-muted);padding:8px 0 24px;line-height:1.7">
+    Click a provider above to narrow the list to its models and to confirm models discovered upstream.
     ${autoSync}
     ${failed.length ? ` Sync failed for ${failed.map(p => `<strong>${esc(p.name)}</strong>`).join(', ')} — open the provider for details.` : ''}
   </div>`;
 }
 
-function _modelsTableHtml(models) {
-  const caption = '<div style="font-size:12px;color:var(--text-secondary);margin:4px 0 6px"><strong style="color:var(--text-primary)">Configured models</strong> — routable through the API</div>';
-  if (!models.length) return `${caption}<div style="font-size:12px;color:var(--text-muted);padding:2px 0 24px">None on this provider yet.</div>`;
+function _modelsTableHtml(models, scope) {
+  const caption = `<div style="font-size:12px;color:var(--text-secondary);margin:4px 0 6px"><strong style="color:var(--text-primary)">Configured models</strong>${scope ? ' ' + esc(scope) : ''} — routable through the API</div>`;
+  if (!models.length) return `${caption}<div style="font-size:12px;color:var(--text-muted);padding:2px 0 24px">None${scope ? ' ' + esc(scope) : ' yet'}. Use Add Model, or confirm one of the discovered models.</div>`;
   return `${caption}<div class="table-wrap glass-static" style="padding:4px;max-height:70vh;overflow:auto">
     <table>
       <tr><th>Model ID</th><th>Display Name</th><th>Provider</th><th>Provider Model</th><th>Input $/1K</th><th>Output $/1K</th><th>Capabilities</th><th>Auto Tier</th><th title="Position among the models of the same tier; model &quot;auto&quot; tries the lower number first">Order</th><th title="Context window in tokens. &quot;auto&quot; skips a model that cannot hold the request">Window</th><th>Status</th><th>Actions</th></tr>
