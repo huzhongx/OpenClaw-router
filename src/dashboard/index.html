@@ -2281,7 +2281,7 @@ function _usageRenderRows(data, page) {
     // provider), input_tokens is the full prompt size.
     const cachePct = l.input_tokens > 0 ? Math.round(100 * cacheRead / l.input_tokens) : 0;
     // model "auto": which tier was picked, by which signal, and why
-    const routeText = l.route_tier ? `auto → ${l.route_tier}（${({ heuristic: '启发式', inherited: '沿用本会话', default: '默认' })[l.route_source] || l.route_source || ''}）：${l.route_reason || ''}` : '';
+    const routeText = l.route_tier ? `auto → ${l.route_tier}（${({ heuristic: '启发式', inherited: '沿用本会话', kept: '信号不足，沿用', default: '默认' })[l.route_source] || l.route_source || ''}）：${l.route_reason || ''}` : '';
     return `
     <tr>
       <td style="white-space:nowrap;font-size:12px">${fmtBeijing(l.created_at)}</td>

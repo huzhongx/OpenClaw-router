@@ -13,8 +13,11 @@
 //      prompt caches survive) and runs the classifier once per human message
 //      instead of once per tool round.
 //   2. A turn whose last message is human-authored is scored by heuristics.
+//      A short message with no planning word in it ("继续", "好") is light.
 //   3. Anything ambiguous goes to heavy: sending a hard task to a cheap model
-//      costs far more than sending an easy one to an expensive model.
+//      costs far more than sending an easy one to an expensive model. Once a
+//      conversation has a tier, an ambiguous follow-up keeps it instead of
+//      moving the conversation to another model.
 //
 // The keyword lists and weights are the tuning knobs. Every decision is
 // written to usage_logs (route_tier / route_source / route_reason) so results
@@ -29,7 +32,9 @@ export interface TierDecision {
   // heuristic: scored from the human message
   // inherited: reused from this conversation
   // default: signals were inconclusive
-  source: 'heuristic' | 'inherited' | 'default';
+  // kept: the message gave no clear signal, so the conversation kept its tier
+  // kept: an ambiguous human message; the conversation kept its tier
+  source: 'heuristic' | 'inherited' | 'kept' | 'default';
   score: number; // > 0 leans heavy, < 0 leans light
   reason: string;
 }
@@ -47,6 +52,9 @@ const HEAVY_RE = /(规划|计划|方案|架构|设计|拆解|分解|思路|策�
 
 /** Executing / mechanical work → light. */
 const LIGHT_RE = /(执行|按方案|按计划|照做|直接改|修改|改成|替换|重命名|运行|格式化|提交|部署|继续|删掉|加上|\b(?:implement|apply|rename|replace|run|format|commit|deploy|go ahead|proceed|continue|just do))/gi;
+
+/** A short message that opens a problem rather than asking for one change ("帮我处理一下这个报错"). Short, but not simple. */
+const OPEN_PROBLEM_RE = /(报错|错误|异常|失败|崩|挂了|不通|不工作|不生效|处理一下|看一下|排查|调试|解决)/i;
 
 /** Client-injected context blocks (Claude Code and others). */
 // The tag may carry attributes (`<system-reminder cls-safety-check="…">`).
@@ -123,7 +131,11 @@ function scoreTask(rawText: string, req: Normalized): TierDecision {
   // "按计划执行" is execution, not planning: drop follow-the-plan phrasing
   // before looking for planning words.
   const heavyWords = unique((text.replace(FOLLOW_PLAN_RE, ' ').match(HEAVY_RE) || []));
-  const lightWords = unique(text.match(LIGHT_RE) || []);
+  // "部署失败了，看一下" reports a failed attempt at something; it asks for a
+  // diagnosis, not for a deploy. In a message that opens a problem the verb
+  // does not count as a request to act.
+  const opensProblem = OPEN_PROBLEM_RE.test(text);
+  const lightWords = unique((opensProblem ? '' : text).match(LIGHT_RE) || []);
 
   const heavy: string[] = [];
   const light: string[] = [];
@@ -132,14 +144,22 @@ function scoreTask(rawText: string, req: Normalized): TierDecision {
   if (followPlan) { l += 4; light.push('要求按既定方案执行'); }
   if (heavyWords.length) { h += 3 + Math.min(heavyWords.length, 3); heavy.push(`规划/分析类用词 ${heavyWords.slice(0, 4).join('、')}`); }
   if (lightWords.length) { l += 2 + Math.min(lightWords.length, 3); light.push(`执行类用词 ${lightWords.slice(0, 4).join('、')}`); }
-  if (PLAN_MODE_RE.test(reminders)) { h += 6; heavy.push('客户端处于计划模式'); }
+  const planMode = PLAN_MODE_RE.test(reminders);
+  if (planMode) { h += 6; heavy.push('客户端处于计划模式'); }
   if (req.reasoning) { h += 4; heavy.push('开启了推理/思考模式'); }
   const steps = (text.match(/^\s*\d+[.、)）]\s*\S/gm) || []).length;
   if (steps >= 3) { h += 2; heavy.push(`列出 ${steps} 个步骤`); }
   const files = new Set(text.match(/[\w./-]+\.(?:tsx?|jsx?|py|java|go|rs|c|cpp|h|hpp|sh|md|json|ya?ml|sql|html|css|vue|toml)/g) || []).size;
   if (files >= 3) { h += 1; heavy.push(`提到 ${files} 个文件`); }
   if (text.length > 600) { h += 1; heavy.push('任务描述较长'); }
-  if (text.length <= 80 && heavyWords.length === 0) { l += 2; light.push('任务描述很短'); }
+  // A short message with no planning word in it is a simple ask. It decides on
+  // its own: with two points it stayed one short of the threshold, so every
+  // short follow-up ("继续", "好") fell through to heavy by default. Two things
+  // outrank it. The client saying "plan" or "think" has said what kind of work
+  // this is. And a short message that opens a problem ("帮我处理一下这个报错")
+  // asks for a diagnosis, which is not simple however few words it takes.
+  if (opensProblem) { h += 2; heavy.push('要求排查/解决问题'); }
+  if (text.length <= 80 && heavyWords.length === 0 && !planMode && !req.reasoning && !opensProblem) { l += 3; light.push('任务描述很短'); }
 
   const describe = (label: string, n: number, parts: string[]) => `${label}信号 ${n}${parts.length ? `（${parts.join('；')}）` : ''}`;
   const detail = `${describe('重档', h, heavy)}，${describe('轻档', l, light)}`;
@@ -200,6 +220,17 @@ export function classifyRequest(body: any, format: RequestFormat): TierDecision 
   }
 
   const d = scoreTask(last.text, req);
+  // A message with no clear signals either way does not move the conversation
+  // to another model. The first message of a conversation has nothing to fall
+  // back on, so that one still goes to heavy.
+  if (d.source === 'default') {
+    const remembered = conversations.get(key);
+    if (remembered && remembered.expires > Date.now()) {
+      const kept = { tier: remembered.tier, source: 'kept' as const, score: 0, reason: `信号不足，沿用本会话之前的档（${remembered.reason}）` };
+      remember(key, kept);
+      return kept;
+    }
+  }
   remember(key, d);
   return d;
 }
