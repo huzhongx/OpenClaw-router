@@ -9,9 +9,10 @@ import type {
   ToolDef,
   StreamChunk,
   ProviderError,
+  RemoteModel,
   TokenUsage,
 } from '../types';
-import { BaseProvider } from './base';
+import { BaseProvider, asString, isContextOverflow } from './base';
 
 // Anthropic messages API format conversion
 // https://docs.anthropic.com/en/api/messages
@@ -163,13 +164,25 @@ export class AnthropicProvider extends BaseProvider {
                   finish_reason: null,
                 }],
               };
-            } else if (block?.type === 'thinking' || block?.type === 'redacted_thinking') {
+            } else if (block?.type === 'thinking') {
+              // opens a thinking block; its text and signature arrive as deltas
               yield {
                 id: responseId,
                 model: modelName,
                 choices: [{
                   index: 0,
-                  delta: { thinking: block.type === 'thinking' ? '' : undefined, thinking_signature: block.type === 'redacted_thinking' ? (block as any).data || '' : undefined },
+                  delta: { thinking: '' },
+                  finish_reason: null,
+                }],
+              };
+            } else if (block?.type === 'redacted_thinking') {
+              // opaque encrypted thinking: complete in this one event
+              yield {
+                id: responseId,
+                model: modelName,
+                choices: [{
+                  index: 0,
+                  delta: { redacted_thinking: (block as any).data || '' },
                   finish_reason: null,
                 }],
               };
@@ -286,11 +299,25 @@ export class AnthropicProvider extends BaseProvider {
             pe.status = errType === 'overloaded_error' ? 529 : 502;
             pe.code = errType;
             // Overloaded/rate-limit/type-5xx are transient → safe to retry on next provider.
-            pe.retryable = errType === 'overloaded_error' || errType === 'rate_limit_error' || /5\d\d/.test(String(pe.status));
+            let retryable = errType === 'overloaded_error' || errType === 'rate_limit_error' || /5\d\d/.test(String(pe.status));
+            // Per-provider quota / usage-limit (Zhipu code 1308) is also retryable:
+            // the limit applies to this provider only, so the next fallback provider
+            // can still serve the request instead of failing the whole chain.
+            const codeNum = Number(errCode);
+            if (codeNum === 1308 || /\b(使用上限|用量上限|Token Plan|5 小时的使用上限|rate.?limit|quota)\b/i.test(errMsg)) {
+              retryable = true;
+            }
+            // Too long for this model: the next one may have a larger window.
+            if (isContextOverflow(errMsg, errCode === undefined ? undefined : String(errCode))) retryable = true;
+            pe.retryable = retryable;
             throw pe;
           }
-        } catch {
-          // Skip malformed chunks
+        } catch (err) {
+          // Only malformed chunks are skipped. The ProviderError thrown above
+          // must escape the generator: this catch used to swallow it, so an
+          // SSE event:error looked like an empty / truncated stream and the
+          // real upstream error never reached the route handler or the logs.
+          if ((err as ProviderError)?.retryable !== undefined) throw err;
         }
       }
     }
@@ -312,6 +339,32 @@ export class AnthropicProvider extends BaseProvider {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * GET {baseUrl}/models with the same auth headers as /messages. Anthropic
+   * pages with has_more / last_id; 1000 is the maximum page size. Third-party
+   * Anthropic-compatible endpoints often do not implement this route — the
+   * caller surfaces the resulting 404 as the sync error.
+   */
+  async listModels(): Promise<RemoteModel[]> {
+    const out: RemoteModel[] = [];
+    const seen = new Set<string>();
+    let afterId = '';
+    for (let page = 0; page < 5; page++) {
+      const url = `${this.baseUrl}/models?limit=1000${afterId ? `&after_id=${encodeURIComponent(afterId)}` : ''}`;
+      const data = await this.fetchModelList(url, this.headers());
+      if (!Array.isArray(data?.data)) throw new Error('unrecognized response: no model list');
+      for (const item of data.data) {
+        const id = asString(item?.id) || '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({ id, displayName: asString(item.display_name), createdAt: asString(item.created_at) });
+      }
+      afterId = asString(data.last_id) || '';
+      if (!data.has_more || !afterId) break;
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
   }
 
   private headers(): Record<string, string> {
@@ -355,10 +408,10 @@ export class AnthropicProvider extends BaseProvider {
         const text = typeof msg.content === 'string' ? msg.content : (msg.content as ContentPart[]).map(p => p.text || '').join('');
         const lastMsg = result[result.length - 1];
         if (lastMsg) {
-          result.push({
-            role: 'user',
-            content: [{ type: 'tool_result', tool_use_id: msg.tool_call_id || '', content: text }],
-          });
+          const toolResult: any = { type: 'tool_result', tool_use_id: msg.tool_call_id || '', content: text };
+          // the client may have put a prompt-cache breakpoint on this result
+          if (msg.cache_control) toolResult.cache_control = msg.cache_control;
+          result.push({ role: 'user', content: [toolResult] });
         }
         continue;
       }
@@ -404,14 +457,19 @@ export class AnthropicProvider extends BaseProvider {
         }
       }
 
-      // Reconstruct thinking blocks preserved from original Anthropic messages
+      // Reconstruct thinking blocks preserved from original Anthropic messages.
+      // They come first, as in the original message: a thinking block precedes
+      // the text and tool_use it reasoned about. The signature is passed on
+      // unchanged — a thinking block without it is rejected upstream.
       const thinkingBlocks = (msg as any)._thinking_blocks;
       if (Array.isArray(thinkingBlocks)) {
-        for (const tb of thinkingBlocks) {
+        for (const tb of thinkingBlocks.slice().reverse()) {
           if (tb.type === 'thinking') {
-            anthropicMsg.content.push({ type: 'thinking', thinking: tb.thinking || '' });
+            const thinking: any = { type: 'thinking', thinking: tb.thinking || '' };
+            if (tb.signature) thinking.signature = tb.signature;
+            anthropicMsg.content.unshift(thinking);
           } else if (tb.type === 'redacted_thinking') {
-            anthropicMsg.content.push({ type: 'redacted_thinking', data: tb.data || '' });
+            anthropicMsg.content.unshift({ type: 'redacted_thinking', data: tb.data || '' });
           }
         }
       }
@@ -434,6 +492,8 @@ export class AnthropicProvider extends BaseProvider {
       name: t.function.name,
       description: t.function.description || '',
       input_schema: t.function.parameters || { type: 'object', properties: {} },
+      // the client may have put a prompt-cache breakpoint on a tool definition
+      ...(t.function.cache_control ? { cache_control: t.function.cache_control } : {}),
     }));
   }
 
@@ -507,7 +567,8 @@ export class AnthropicProvider extends BaseProvider {
     const err = new Error(message) as Error & ProviderError;
     err.status = res.status;
     err.code = code;
-    err.retryable = res.status === 429 || res.status === 529 || res.status >= 500;
+    // Too long for this model is retryable too: the next one may have a larger window.
+    err.retryable = res.status === 429 || res.status === 529 || res.status >= 500 || isContextOverflow(message, code);
     throw err;
   }
 }

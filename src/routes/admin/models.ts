@@ -1,21 +1,8 @@
 import { Router, Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 import { getDb } from '../../db/connection';
 import { adminAuth } from '../../middleware/admin-auth';
-
-const modelPostSchema = z.object({
-  model_id: z.string().min(1),
-  display_name: z.string().optional(),
-  provider_id: z.string().min(1),
-  provider_model_id: z.string().min(1),
-  input_price_per_1k: z.number().min(0).optional(),
-  output_price_per_1k: z.number().min(0).optional(),
-  max_tokens: z.number().int().positive().optional(),
-  supports_tools: z.boolean().optional(),
-  supports_vision: z.boolean().optional(),
-  supports_json_mode: z.boolean().optional(),
-});
+import { ModelAlreadyServedError, ModelIdTakenError, addModelForProvider, modelCreateSchema } from '../../services/model-catalog';
 
 const modelPutSchema = z.object({
   display_name: z.string().optional(),
@@ -28,6 +15,11 @@ const modelPutSchema = z.object({
   supports_tools: z.boolean().optional(),
   supports_vision: z.boolean().optional(),
   supports_json_mode: z.boolean().optional(),
+  tier: z.enum(['heavy', 'light']).nullable().optional(),
+  // position among the models of the same tier when "auto" picks one (lower first)
+  tier_rank: z.number().int().min(0).max(99999).optional(),
+  // context window in tokens; null = use what the provider's model list reported
+  context_window: z.number().int().positive().nullable().optional(),
 });
 
 const router = Router();
@@ -44,29 +36,24 @@ router.get('/', (_req: Request, res: Response) => {
 
 // POST /admin/models
 router.post('/', (req: Request, res: Response) => {
-  const parsed = modelPostSchema.safeParse(req.body);
+  const parsed = modelCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: { message: parsed.error.issues.map(i => i.message).join(', ') } });
     return;
   }
   const db = getDb();
-  const { model_id, display_name, provider_id, provider_model_id, input_price_per_1k, output_price_per_1k, max_tokens, supports_tools, supports_vision, supports_json_mode } = parsed.data;
-
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const id = uuidv4();
   try {
-    db.prepare(
-      'INSERT INTO models (id, model_id, display_name, provider_id, provider_model_id, input_price_per_1k, output_price_per_1k, max_tokens, supports_tools, supports_vision, supports_json_mode, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
-    ).run(id, model_id, display_name || model_id, provider_id, provider_model_id, input_price_per_1k || 0, output_price_per_1k || 0, max_tokens || null, supports_tools ? 1 : 0, supports_vision ? 1 : 0, supports_json_mode ? 1 : 0, now, now);
-  } catch (err: any) {
-    if (err.message?.includes('UNIQUE')) {
-      res.status(409).json({ error: { message: 'Model ID already exists' } });
+    // A free id becomes a new model; an id that already exists gets this
+    // provider as its next fallback.
+    const added = db.transaction(() => addModelForProvider(db, parsed.data))();
+    res.json({ success: true, id: added.id, model_id: added.model_id, attached: !!added.attached, priority: added.attached?.priority });
+  } catch (err) {
+    if (err instanceof ModelIdTakenError || err instanceof ModelAlreadyServedError) {
+      res.status(409).json({ error: { message: err.message } });
       return;
     }
     throw err;
   }
-
-  res.json({ success: true, id, model_id });
 });
 
 // PUT /admin/models/:id
@@ -100,13 +87,39 @@ router.put('/:id', (req: Request, res: Response) => {
     now, req.params.id
   );
 
+  // tier can be set or cleared (null); the UPDATE above relies on COALESCE,
+  // which cannot clear a value, so it is written separately.
+  if (parsed.data.tier !== undefined) {
+    db.prepare('UPDATE models SET tier = ?, updated_at = ? WHERE id = ?').run(parsed.data.tier, now, req.params.id);
+  }
+  // Same for the context window (null = back to what the provider reported); the rank is a plain number.
+  if (parsed.data.context_window !== undefined) {
+    db.prepare('UPDATE models SET context_window = ?, updated_at = ? WHERE id = ?').run(parsed.data.context_window, now, req.params.id);
+  }
+  if (parsed.data.tier_rank !== undefined) {
+    db.prepare('UPDATE models SET tier_rank = ?, updated_at = ? WHERE id = ?').run(parsed.data.tier_rank, now, req.params.id);
+  }
+
+  // A route of the same id takes over serving a model once another provider is
+  // attached to it. The Active switch on the Models page must still switch the
+  // id off, so it applies to that route too.
+  if (parsed.data.is_active !== undefined) {
+    db.prepare('UPDATE routes SET is_active = ?, updated_at = ? WHERE model_id = (SELECT model_id FROM models WHERE id = ?)')
+      .run(parsed.data.is_active ? 1 : 0, now, req.params.id);
+  }
+
   res.json({ success: true });
 });
 
 // DELETE /admin/models/:id
 router.delete('/:id', (req: Request, res: Response) => {
   const db = getDb();
-  db.prepare('DELETE FROM models WHERE id = ?').run(req.params.id);
+  db.transaction(() => {
+    // The route of the same id (created when another provider was attached)
+    // would keep serving the id at price 0, so it goes with the model.
+    db.prepare('DELETE FROM routes WHERE model_id IN (SELECT model_id FROM models WHERE id = ?)').run(req.params.id);
+    db.prepare('DELETE FROM models WHERE id = ?').run(req.params.id);
+  })();
   res.json({ success: true });
 });
 

@@ -29,6 +29,20 @@ export function getDb(): Database.Database {
     // Migration: add ttft_ms column if missing
     try { db.exec('ALTER TABLE usage_logs ADD COLUMN ttft_ms INTEGER'); } catch { /* column already exists */ }
 
+    // Migration: columns written by usage-logger. Without them every usage
+    // insert fails and the log rows are silently dropped.
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN finish_reason TEXT'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN cache_read_input_tokens INTEGER NOT NULL DEFAULT 0'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0'); } catch { /* column already exists */ }
+
+    // Migration: tiers for model "auto" + the routing decision on usage logs
+    try { db.exec('ALTER TABLE models ADD COLUMN tier TEXT'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE models ADD COLUMN tier_rank INTEGER NOT NULL DEFAULT 100'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE models ADD COLUMN context_window INTEGER'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN route_tier TEXT'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN route_source TEXT'); } catch { /* column already exists */ }
+    try { db.exec('ALTER TABLE usage_logs ADD COLUMN route_reason TEXT'); } catch { /* column already exists */ }
+
     // Migration: add capability flags to models table
     try { db.exec('ALTER TABLE models ADD COLUMN supports_tools INTEGER NOT NULL DEFAULT 0'); } catch { /* already exists */ }
     try { db.exec('ALTER TABLE models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0'); } catch { /* already exists */ }

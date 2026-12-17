@@ -1,6 +1,7 @@
 import { createApp } from './app';
 import { config } from './config';
 import { getDb } from './db/connection';
+import { startModelDiscoverySchedule } from './services/model-discovery';
 import pino from 'pino';
 
 const logger = pino({ level: config.logLevel });
@@ -21,6 +22,7 @@ async function main() {
     logger.info(`OpenClaw Router listening on http://${config.host}:${config.port}`);
     logger.info(`Admin panel: http://${config.host}:${config.port}/admin`);
     logger.info(`API base: http://${config.host}:${config.port}/v1`);
+    startModelDiscoverySchedule();
   });
 }
 

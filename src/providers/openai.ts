@@ -3,10 +3,34 @@ import type {
   ProviderRequest,
   ProviderResponse,
   ProviderChoice,
+  ProviderMessage,
+  RemoteModel,
   StreamChunk,
   ProviderError,
 } from '../types';
-import { BaseProvider } from './base';
+import { BaseProvider, asNumber, asString, isContextOverflow } from './base';
+
+// Listed by GET /models but unusable with /chat/completions: embeddings, audio,
+// image, moderation, legacy completions and reranker families.
+const NON_CHAT_MODEL_ID = /^(text-embedding|dall-e|whisper|tts-|gpt-image|gpt-audio|gpt-realtime|omni-moderation|text-moderation|babbage|davinci|text-search|text-similarity|code-search|rerank|embed-)/i;
+
+/**
+ * Fields of the Anthropic format that travel inside the router's messages —
+ * prompt-cache breakpoints, and the thinking blocks an Anthropic upstream
+ * needs back — have no meaning on an OpenAI-compatible API, and a strict one
+ * rejects unknown keys. Leave them out.
+ */
+function withoutCacheControl<T extends object>(value: T): T {
+  if (!value || typeof value !== 'object' || !('cache_control' in value)) return value;
+  const { cache_control, ...rest } = value as Record<string, unknown>;
+  return rest as T;
+}
+
+function toOpenAiMessage(message: ProviderMessage): ProviderMessage {
+  const { _thinking_blocks, ...rest } = message as ProviderMessage & { _thinking_blocks?: unknown };
+  const out = withoutCacheControl(rest);
+  return Array.isArray(out.content) ? { ...out, content: out.content.map(withoutCacheControl) } : out;
+}
 
 export class OpenAIProvider extends BaseProvider {
   async chat(request: ProviderRequest): Promise<ProviderResponse> {
@@ -139,6 +163,40 @@ export class OpenAIProvider extends BaseProvider {
     }
   }
 
+  /**
+   * GET {baseUrl}/models. Covers OpenAI, Mistral and the OpenAI-compatible
+   * gateways; also inherited by MistralProvider and OpenAICompatibleProvider.
+   */
+  async listModels(): Promise<RemoteModel[]> {
+    const data = await this.fetchModelList(`${this.baseUrl}/models`, this.headers());
+    // OpenAI / Mistral / Anthropic-style listings use "data"; some gateways use "models".
+    if (!Array.isArray(data?.data) && !Array.isArray(data?.models)) {
+      throw new Error('unrecognized response: no model list');
+    }
+    const items: unknown[] = Array.isArray(data.data) ? data.data : data.models;
+    const seen = new Set<string>();
+    const out: RemoteModel[] = [];
+    for (const raw of items) {
+      const item: Record<string, any> = typeof raw === 'string' ? { id: raw } : (raw && typeof raw === 'object' ? raw : {});
+      const id = asString(item.id ?? item.name ?? item.model) || '';
+      if (!id || seen.has(id) || NON_CHAT_MODEL_ID.test(id)) continue;
+      seen.add(id);
+      const created = asNumber(item.created);
+      out.push({
+        id,
+        displayName: asString(item.display_name ?? item.displayName) || (item.id ? asString(item.name) : undefined),
+        ownedBy: asString(item.owned_by ?? item.ownedBy),
+        createdAt: asString(item.created_at) || (created !== undefined ? new Date(created * 1000).toISOString() : undefined),
+        contextWindow: asNumber(item.context_length ?? item.context_window ?? item.max_context_length ?? item.input_token_limit),
+        maxOutputTokens: asNumber(item.max_completion_tokens ?? item.max_output_tokens ?? item.output_token_limit ?? item.top_provider?.max_completion_tokens),
+        // OpenRouter-style pricing, as USD-per-token strings
+        inputPricePerToken: asNumber(item.pricing?.prompt),
+        outputPricePerToken: asNumber(item.pricing?.completion),
+      });
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
   protected headers(): Record<string, string> {
     const h: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -152,7 +210,7 @@ export class OpenAIProvider extends BaseProvider {
   private buildBody(request: ProviderRequest): any {
     const body: any = {
       model: request.model,
-      messages: request.messages,
+      messages: request.messages.map(toOpenAiMessage),
     };
     if (request.temperature !== undefined) body.temperature = request.temperature;
     if (request.top_p !== undefined) body.top_p = request.top_p;
@@ -163,7 +221,11 @@ export class OpenAIProvider extends BaseProvider {
     if (request.stop) body.stop = request.stop;
     if (request.stream !== undefined) body.stream = request.stream;
     if (request.stream) body.stream_options = { include_usage: true };
-    if (request.tools?.length) body.tools = request.tools;
+    if (request.tools?.length) {
+      // Anthropic's cache_control on a tool definition is meaningless (and can be
+      // rejected as unknown) on an OpenAI-compatible API: leave it out.
+      body.tools = request.tools.map(t => (t.function?.cache_control === undefined ? t : { ...t, function: { ...t.function, cache_control: undefined } }));
+    }
     if (request.tool_choice) body.tool_choice = request.tool_choice;
     if (request.response_format) body.response_format = request.response_format;
     if (request.user) body.user = request.user;
@@ -201,7 +263,21 @@ export class OpenAIProvider extends BaseProvider {
     const err = new Error(message) as Error & ProviderError;
     err.status = res.status;
     err.code = code;
-    err.retryable = res.status === 429 || res.status >= 500;
+    // 429 (rate limit) and 5xx are always retryable.
+    let retryable = res.status === 429 || res.status >= 500;
+    // Some providers (e.g. Tencent hy3, MiniMax) return quota / usage-limit
+    // errors with non-429 HTTP status. These are per-provider limits — the
+    // request can still succeed on the next provider in the fallback chain, so
+    // treat them as retryable. Detect via Zhipu/OpenAI-style numeric error
+    // codes (1308 = quota/rate limit reached) and keyword heuristics.
+    const codeNum = Number(code);
+    const isQuotaError =
+      codeNum === 1308 ||
+      /\b(使用上限|用量上限|Token Plan|5 小时的使用上限|rate.?limit|quota|too many requests)\b/i.test(message);
+    if (isQuotaError) retryable = true;
+    // Too long for this model: the next one may have a larger window.
+    if (!retryable && isContextOverflow(message, code)) retryable = true;
+    err.retryable = retryable;
     throw err;
   }
 }

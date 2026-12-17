@@ -1,7 +1,9 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { resolveRoute, resolveModel, listActiveModels, AutoRouteRequiredError, resolveRouteWithFallbacks } from '../../providers/router';
+import { allTooLong } from '../../providers/base';
 import { autoRoute } from '../../services/auto-routing';
+import { classifyRequest, setRouteDecision } from '../../services/task-tier';
 import type { RoutingStrategy } from '../../types';
 import { createProvider } from '../../providers/registry';
 import { deductUsage, calculateCost, toCents } from '../../services/billing';
@@ -65,8 +67,13 @@ router.post('/chat/completions', apiKeyAuth, rateLimit, async (req: Request, res
       entries = resolveRoute(body.model);
     } catch (err: any) {
       if (err instanceof AutoRouteRequiredError) {
-        const strategy = err.strategy as RoutingStrategy;
-        const result = autoRoute(body, strategy);
+        // Decide the task tier first: heavy tasks go to the heavy models,
+        // light ones to the cheap models. The decision is parked for the usage
+        // log, together with what the request size ruled out.
+        const decision = classifyRequest(body, 'openai');
+        const result = autoRoute(body, decision.tier);
+        if (result.notes.length) decision.reason = [decision.reason, ...result.notes].filter(Boolean).join('；');
+        setRouteDecision(requestId, decision);
         if (!result.selectedModelId) {
           res.status(422).json({ error: { message: 'No models available for auto-routing', type: 'invalid_request_error' } });
           return;
@@ -165,8 +172,12 @@ async function handleNonStreaming(
       const latencyMs = Date.now() - startTime;
       const nsFinishReason = response.choices?.[0]?.finish_reason || null;
 
-      // Look up model for pricing
-      const model = resolveModel(eid);
+      // Price and log by the model that actually served the request. This is
+      // eid for every request except model "auto", where eid is the literal
+      // "auto" — that has no price row, so auto-routed requests were logged as
+      // "auto" and never billed.
+      const servedModelId = entry.model?.model_id || eid;
+      const model = resolveModel(servedModelId);
       const costCents = model ? toCents(calculateCost(usage, model)) : 0;
 
       // Billing
@@ -178,7 +189,7 @@ async function handleNonStreaming(
       logUsage({
         userId: req.userId!,
         apiKeyId: req.apiKeyId || null,
-        modelId: eid,
+        modelId: servedModelId,
         providerId: entry.providerConfig.id,
         providerName: entry.providerConfig.name,
         providerModelId: entry.providerModelId,
@@ -203,7 +214,8 @@ async function handleNonStreaming(
         id: response.id || requestId,
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
-        model: body.model,
+        // the model that answered, so a `model: "auto"` request can be told apart
+        model: servedModelId,
         choices: response.choices.map(c => ({
           index: c.index,
           message: c.message,
@@ -225,15 +237,21 @@ async function handleNonStreaming(
     }
   }
 
-  // All providers failed
-  res.status(502).json({
-    error: {
-      message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
-      type: 'upstream_error',
-      param: null,
-      code: 'all_providers_failed',
-    },
-  });
+  // All providers failed. When every one of them said the request itself is
+  // too long, that is the client's to fix: a 400 with the upstream's own words.
+  const tooLong = allTooLong(errors);
+  if (tooLong) {
+    res.status(400).json({ error: { message: tooLong.message, type: tooLong.type, param: null, code: tooLong.code } });
+  } else {
+    res.status(502).json({
+      error: {
+        message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
+        type: 'upstream_error',
+        param: null,
+        code: 'all_providers_failed',
+      },
+    });
+  }
 
   logUsage({
     userId: req.userId!,
@@ -303,6 +321,7 @@ async function handleStreaming(
 
   try {
     let ttftMs: number | null = null;
+    let stoppedByClient = false; // client disconnected before any content was delivered
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
@@ -320,6 +339,13 @@ async function handleStreaming(
         user: body.user,
       };
 
+      // Hoisted so the catch below can tell whether real output (text,
+      // thinking or tool calls) was already sent to the client in this
+      // attempt. Role-only chunks don't count: a retry may safely follow them.
+      let streamedContent = false;
+      // Model that serves this attempt — eid, or the concrete model for "auto"
+      // (see handleNonStreaming).
+      const servedModelId = entry.model?.model_id || eid;
       try {
         const providerStream = provider.chatStream(providerRequest, clientAbort.signal);
         let totalUsage = emptyUsage();
@@ -354,6 +380,11 @@ async function handleStreaming(
             if (delta && (delta.content || delta.thinking || delta.tool_calls || delta.role)) {
               hasContent = true;
             }
+            // Real output was written to the client: a retry would append a
+            // second answer to the same stream.
+            if (delta && (delta.content || delta.thinking || delta.tool_calls)) {
+              streamedContent = true;
+            }
             if (delta?.tool_calls?.length) {
               hasToolCalls = true;
             }
@@ -365,7 +396,7 @@ async function handleStreaming(
               id: chunk.id || requestId,
               object: 'chat.completion.chunk',
               created: Math.floor(Date.now() / 1000),
-              model: eid,
+              model: servedModelId,
               choices: chunk.choices,
               ...(chunk.usage ? { usage: chunk.usage } : {}),
             })}\n\n`;
@@ -481,7 +512,7 @@ async function handleStreaming(
         }
 
         const latencyMs = Date.now() - startTime;
-        const model = resolveModel(eid);
+        const model = resolveModel(servedModelId);
         const costCents = model ? toCents(calculateCost(totalUsage, model)) : 0;
 
         if (!wasCancelled) {
@@ -494,7 +525,7 @@ async function handleStreaming(
           }
           logUsage({
             userId: req.userId!, apiKeyId: req.apiKeyId || null,
-            modelId: eid, providerId: entry.providerConfig.id,
+            modelId: servedModelId, providerId: entry.providerConfig.id,
             providerName: entry.providerConfig.name,
             providerModelId: entry.providerModelId, requestId,
             inputTokens: totalUsage.prompt_tokens, outputTokens: totalUsage.completion_tokens,
@@ -515,7 +546,7 @@ async function handleStreaming(
         }
         logUsage({
           userId: req.userId!, apiKeyId: req.apiKeyId || null,
-          modelId: eid, providerId: entry.providerConfig.id,
+          modelId: servedModelId, providerId: entry.providerConfig.id,
           providerName: entry.providerConfig.name,
           providerModelId: entry.providerModelId, requestId,
           inputTokens: totalUsage.prompt_tokens, outputTokens: totalUsage.completion_tokens,
@@ -530,8 +561,13 @@ async function handleStreaming(
         cleanup();
         return;
       } catch (err: any) {
-        // If client disconnected, stop retrying
-        if (clientDisconnected) break;
+        // If client disconnected, stop retrying. The aborted upstream request
+        // surfaces here as a stream error — that is a cancel, not a provider
+        // failure, so it must not be logged below as "All providers failed".
+        if (clientDisconnected) {
+          stoppedByClient = true;
+          break;
+        }
 
         const message = typeof err?.message === 'string' ? err.message : String(err);
         const pe: ProviderError = err?.retryable !== undefined ? err : {
@@ -541,6 +577,11 @@ async function handleStreaming(
         };
         errors.push(pe);
         lastFailedEntry = entry;
+
+        // Real output already reached the client: retrying would append a
+        // second answer to the same stream. End here instead — the "All
+        // providers failed" block below sends the error + [DONE] and logs it.
+        if (streamedContent) break;
 
         if (pe.retryable && i < entries.length - 1) {
           console.error(`[fallback] ${entry.providerConfig.name}/${entry.providerModelId} failed (retryable): ${pe.status} ${message} — retrying with next provider`);
@@ -555,14 +596,45 @@ async function handleStreaming(
       }
     }
 
-    // All providers failed
-    const errorData = {
-      error: {
-        message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
-        type: 'upstream_error',
-        code: 'all_providers_failed',
-      },
-    };
+    if (stoppedByClient) {
+      // The client went away before any content was delivered.
+      logUsage({
+        userId: req.userId!,
+        apiKeyId: req.apiKeyId || null,
+        modelId: eid,
+        providerId: lastFailedEntry?.providerConfig?.id || '',
+        providerName: lastFailedEntry?.providerConfig?.name || '',
+        providerModelId: lastFailedEntry?.providerModelId || eid,
+        requestId,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        costCents: 0,
+        latencyMs: Date.now() - startTime,
+        ttftMs: null,
+        finishReason: null,
+        status: 'cancelled',
+        errorMessage: 'Client disconnected',
+        ipAddress: req.ip || null,
+        userAgent: req.headers['user-agent'] || null,
+      });
+      return;
+    }
+
+    // All providers failed. The status line went out with the stream, so "the
+    // request is too long" can only be flagged in the error itself.
+    const tooLong = allTooLong(errors);
+    const errorData = tooLong
+      ? { error: { message: tooLong.message, type: tooLong.type, code: tooLong.code } }
+      : {
+        error: {
+          message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
+          type: 'upstream_error',
+          code: 'all_providers_failed',
+        },
+      };
     res.write(`data: ${JSON.stringify(errorData)}\n\n`);
     res.write('data: [DONE]\n\n');
     res.end();

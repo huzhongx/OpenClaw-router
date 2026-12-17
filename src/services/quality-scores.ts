@@ -71,13 +71,23 @@ export function deleteQualityOverride(modelId: string): boolean {
   return result.changes > 0;
 }
 
-export function getLatencyP50(modelId: string, providerId: string): number | null {
+// Keyed by provider_name, not provider_id: usage_logs.provider_id holds the
+// models / route_entries row id (see rowToProviderConfig), so matching it
+// against models.provider_id never found a row and the "fastest" strategy
+// silently degraded to alphabetical order. Limited to the last 30 days so the
+// lookup stays cheap (idx_usage_logs_model_id) and reflects current performance.
+export function getLatencyP50(modelId: string, providerName: string): number | null {
   const db = getDb();
   const row = db.prepare(`
     SELECT latency_ms FROM usage_logs
-    WHERE model_id = ? AND provider_id = ? AND status = 'success' AND latency_ms IS NOT NULL AND latency_ms > 0
+    WHERE model_id = ? AND provider_name = ? AND status = 'success' AND latency_ms IS NOT NULL AND latency_ms > 0
+      AND created_at >= datetime('now', '-30 days')
     ORDER BY latency_ms
-    LIMIT 1 OFFSET (SELECT COUNT(*) / 2 FROM usage_logs WHERE model_id = ? AND provider_id = ? AND status = 'success' AND latency_ms IS NOT NULL AND latency_ms > 0)
-  `).get(modelId, providerId, modelId, providerId) as { latency_ms: number } | undefined;
+    LIMIT 1 OFFSET (
+      SELECT COUNT(*) / 2 FROM usage_logs
+      WHERE model_id = ? AND provider_name = ? AND status = 'success' AND latency_ms IS NOT NULL AND latency_ms > 0
+        AND created_at >= datetime('now', '-30 days')
+    )
+  `).get(modelId, providerName, modelId, providerName) as { latency_ms: number } | undefined;
   return row?.latency_ms ?? null;
 }

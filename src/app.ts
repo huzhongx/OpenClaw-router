@@ -21,6 +21,7 @@ import adminBillingRouter from './routes/admin/billing';
 import adminQualityRouter from './routes/admin/quality';
 import adminRoutingConfigRouter from './routes/admin/routing-config';
 import adminImportRouter from './routes/admin/import';
+import adminDiscoveryRouter from './routes/admin/model-discovery';
 import dashboardRouter from './dashboard/dashboard';
 import userBalanceRouter from './routes/user/balance';
 import userUsageRouter from './routes/user/usage';
@@ -83,6 +84,7 @@ export function createApp(): express.Application {
   app.use('/admin/quality', adminQualityRouter);
   app.use('/admin/routing', adminRoutingConfigRouter);
   app.use('/admin/import', adminImportRouter);
+  app.use('/admin/model-discovery', adminDiscoveryRouter);
 
   // User routes (require API key)
   app.use('/user', userBalanceRouter, userUsageRouter, userKeysRouter);

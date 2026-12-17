@@ -1,6 +1,10 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
-import { resolveRoute, resolveModel } from '../../providers/router';
+import { resolveRoute, resolveModel, AutoRouteRequiredError, resolveRouteWithFallbacks } from '../../providers/router';
+import { allTooLong } from '../../providers/base';
+import { autoRoute } from '../../services/auto-routing';
+import { classifyRequest, setRouteDecision } from '../../services/task-tier';
+import type { RoutingStrategy } from '../../types';
 import { createProvider } from '../../providers/registry';
 import { deductUsage, calculateCost, toCents } from '../../services/billing';
 import { normalizeUsage, emptyUsage, isUsageValid, estimateTokens } from '../../services/token-counter';
@@ -27,6 +31,11 @@ const anthropicContentBlockSchema = z.object({
   content: z.any().optional(),
   thinking: z.string().optional(),
   data: z.string().optional(),
+  // A thinking block comes back with its signature; without it the block is not
+  // valid in a later turn. Zod drops keys that are not listed here.
+  signature: z.string().optional(),
+  // Anthropic prompt-cache breakpoint. Clients that use it (Claude Code) rely on it.
+  cache_control: z.any().optional(),
 });
 
 const anthropicContentSchema = z.array(anthropicContentBlockSchema);
@@ -40,6 +49,8 @@ const anthropicToolSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
   input_schema: z.any().optional(),
+  // prompt-cache breakpoint on a tool definition
+  cache_control: z.any().optional(),
 });
 
 const messagesRequestSchema = z.object({
@@ -58,11 +69,11 @@ const messagesRequestSchema = z.object({
 });
 
 type AnthropicContentBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+  | { type: 'text'; text: string; cache_control?: any }
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string }; cache_control?: any }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, any> }
-  | { type: 'tool_result'; tool_use_id: string; content: string | any[] }
-  | { type: 'thinking'; thinking: string }
+  | { type: 'tool_result'; tool_use_id: string; content: string | any[]; cache_control?: any }
+  | { type: 'thinking'; thinking: string; signature?: string }
   | { type: 'redacted_thinking'; data: string };
 
 type AnthropicRequest = z.infer<typeof messagesRequestSchema>;
@@ -88,7 +99,24 @@ router.post('/messages', apiKeyAuth, rateLimit, async (req: Request, res: Respon
   const requestId = `msg_${uuidv4().slice(0, 24)}`;
 
   try {
-    const entries = resolveRoute(body.model);
+    let entries;
+    try {
+      entries = resolveRoute(body.model);
+    } catch (err: any) {
+      // model "auto": classify the task, then let its tier pick the model
+      // chain (same behaviour as /v1/chat/completions).
+      if (!(err instanceof AutoRouteRequiredError)) throw err;
+      const decision = classifyRequest(body, 'anthropic');
+      // what the request size ruled out goes into the usage log next to the decision
+      const result = autoRoute(body, decision.tier);
+      if (result.notes.length) decision.reason = [decision.reason, ...result.notes].join('；');
+      setRouteDecision(requestId, decision);
+      if (!result.selectedModelId) {
+        res.status(422).json({ type: 'error', error: { type: 'invalid_request_error', message: 'No models available for auto-routing' } });
+        return;
+      }
+      entries = resolveRouteWithFallbacks([result.selectedModelId, ...result.fallbackModelIds]);
+    }
 
     if (body.stream) {
       return await handleStreaming(req, res, body, entries, requestId, startTime);
@@ -136,28 +164,34 @@ router.post('/messages', apiKeyAuth, rateLimit, async (req: Request, res: Respon
 // Convert Anthropic messages → ProviderRequest
 // ============================================================
 
-function toProviderMessages(body: AnthropicRequest): Array<{ role: string; content: string | any; tool_calls?: any; tool_call_id?: string; name?: string }> {
+function toProviderMessages(body: AnthropicRequest): Array<{ role: string; content: string | any; tool_calls?: any; tool_call_id?: string; name?: string; cache_control?: any }> {
   const messages: Array<any> = [];
 
-  // System prompt as first system message
-  if (body.system) {
-    if (typeof body.system === 'string') {
-      if (body.system) messages.push({ role: 'system', content: body.system });
-    } else {
-      // Structured system blocks — preserve cache_control
-      const blocks = body.system as any[];
-      const contentParts = blocks.filter(b => b.type === 'text').map(b => {
-        const part: any = { type: 'text', text: b.text || '' };
-        if (b.cache_control) part.cache_control = b.cache_control;
-        return part;
-      });
-      if (contentParts.length > 0) {
-        messages.push({ role: 'system', content: contentParts });
-      }
+  // Everything the client wants treated as instructions: the `system` prompt,
+  // plus the role "system" messages a client sends inside `messages`.
+  let systemText = '';
+  const systemParts: any[] = [];
+  const addSystemBlocks = (blocks: any[]) => {
+    for (const b of blocks) {
+      if (b.type !== 'text') continue;
+      const part: any = { type: 'text', text: b.text || '' };
+      // Structured blocks — preserve cache_control
+      if (b.cache_control) part.cache_control = b.cache_control;
+      systemParts.push(part);
     }
-  }
+  };
+  if (typeof body.system === 'string') systemText = body.system;
+  else if (Array.isArray(body.system)) addSystemBlocks(body.system);
 
   for (const msg of body.messages) {
+    // Claude Code sends context this way (environment, project instructions).
+    // The Messages API has no "system" role inside `messages`, and this message
+    // used to be dropped silently, so the model never saw that context.
+    if (msg.role === 'system') {
+      if (typeof msg.content === 'string') systemText += (systemText ? '\n\n' : '') + msg.content;
+      else addSystemBlocks(msg.content as any[]);
+      continue;
+    }
     if (typeof msg.content === 'string') {
       messages.push({ role: msg.role, content: msg.content });
     } else {
@@ -199,9 +233,26 @@ function toProviderMessages(body: AnthropicRequest): Array<{ role: string; conte
         }
         messages.push(msgObj);
       } else if (msg.role === 'user') {
-        // For user messages, handle tool_result blocks
+        // Text/image blocks of this turn. Text-only turns keep the existing
+        // shape (one plain string message per block). A turn containing an
+        // image is sent as one multimodal message with real image_url parts:
+        // images used to be passed as a base64 data-URL *string*, i.e. plain
+        // text the upstream model could not see.
+        let turn: Array<{ type: string; text?: string; image_url?: { url: string }; cache_control?: any }> = [];
+        const flushTurn = () => {
+          // A turn with an image, or with a prompt-cache breakpoint on one of its
+          // blocks, has to keep its block structure; other turns stay plain strings.
+          if (turn.some((part) => part.type === 'image_url' || part.cache_control)) {
+            messages.push({ role: 'user', content: turn });
+          } else {
+            for (const part of turn) messages.push({ role: 'user', content: part.text || '' });
+          }
+          turn = [];
+        };
+
         for (const block of blocks) {
           if (block.type === 'tool_result') {
+            flushTurn();
             const resultContent = typeof block.content === 'string'
               ? block.content
               : Array.isArray(block.content)
@@ -215,20 +266,29 @@ function toProviderMessages(body: AnthropicRequest): Array<{ role: string; conte
               role: 'tool',
               content: resultContent,
               tool_call_id: block.tool_use_id,
+              ...(block.cache_control ? { cache_control: block.cache_control } : {}),
             });
           } else if (block.type === 'text') {
-            messages.push({ role: 'user', content: block.text || '' });
+            turn.push({ type: 'text', text: block.text || '', ...(block.cache_control ? { cache_control: block.cache_control } : {}) });
           } else if (block.type === 'image') {
-            // Convert to data URL format for provider
-            const src = block.source;
-            messages.push({
-              role: 'user',
-              content: `data:${src.media_type};base64,${src.data}`,
+            turn.push({
+              type: 'image_url',
+              image_url: { url: `data:${block.source.media_type};base64,${block.source.data}` },
+              ...(block.cache_control ? { cache_control: block.cache_control } : {}),
             });
           }
         }
+        flushTurn();
       }
     }
+  }
+
+  // The instructions lead the conversation, whatever position the client put them in.
+  if (systemParts.length > 0) {
+    if (systemText) systemParts.unshift({ type: 'text', text: systemText });
+    messages.unshift({ role: 'system', content: systemParts });
+  } else if (systemText) {
+    messages.unshift({ role: 'system', content: systemText });
   }
 
   return messages as any;
@@ -242,6 +302,7 @@ function toProviderTools(tools: AnthropicRequest['tools']): any[] | undefined {
       name: t.name,
       description: t.description || '',
       parameters: t.input_schema || { type: 'object', properties: {} },
+      ...(t.cache_control ? { cache_control: t.cache_control } : {}),
     },
   }));
 }
@@ -282,7 +343,8 @@ function toAnthropicResponse(
   if (Array.isArray(thinkingBlocks)) {
     for (const tb of thinkingBlocks) {
       if (tb.type === 'thinking') {
-        content.push({ type: 'thinking', thinking: tb.thinking || '' });
+        // the signature travels with the block: the client has to send it back unchanged
+        content.push({ type: 'thinking', thinking: tb.thinking || '', ...(tb.signature ? { signature: tb.signature } : {}) });
       } else if (tb.type === 'redacted_thinking') {
         content.push({ type: 'redacted_thinking', data: tb.data || '' });
       }
@@ -367,7 +429,10 @@ async function handleNonStreaming(
       const usage = normalizeUsage(response.usage);
       const latencyMs = Date.now() - startTime;
       const nsFinishReason = response.choices?.[0]?.finish_reason || null;
-      const model = resolveModel(body.model);
+      // Price and log by the model that actually served the request (body.model
+      // is the literal "auto" for auto-routed requests and has no price row).
+      const servedModelId = entry.model?.model_id || body.model;
+      const model = resolveModel(servedModelId);
       const costCents = model ? toCents(calculateCost(usage, model)) : 0;
 
       if (model && req.userId) {
@@ -377,7 +442,7 @@ async function handleNonStreaming(
       logUsage({
         userId: req.userId!,
         apiKeyId: req.apiKeyId || null,
-        modelId: body.model,
+        modelId: servedModelId,
         providerId: entry.providerConfig.id,
         providerName: entry.providerConfig.name,
         providerModelId: entry.providerModelId,
@@ -412,13 +477,20 @@ async function handleNonStreaming(
     }
   }
 
-  res.status(502).json({
-    type: 'error',
-    error: {
-      type: 'api_error',
-      message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
-    },
-  });
+  // When every provider said the request itself is too long, that is the
+  // client's to fix: a 400 with the upstream's own words, not a gateway failure.
+  const tooLong = allTooLong(errors);
+  if (tooLong) {
+    res.status(400).json({ type: 'error', error: { type: tooLong.type, message: tooLong.message } });
+  } else {
+    res.status(502).json({
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message: `All providers failed: ${errors.map(e => String(e.message || e)).join('; ')}`,
+      },
+    });
+  }
 
   logUsage({
     userId: req.userId!,
@@ -501,6 +573,7 @@ async function handleStreaming(
 
   try {
     let ttftMs: number | null = null;
+    let stoppedByClient = false; // client disconnected before any content was delivered
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
@@ -571,20 +644,39 @@ async function handleStreaming(
               }
               output += `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'thinking_delta', thinking: choice.delta.thinking } })}\n\n`;
             } else if (choice.delta?.thinking_signature !== undefined) {
+              // A signature belongs to the thinking block it signs: it must be a
+              // signature_delta on an open "thinking" block. It used to be sent on a
+              // separate "redacted_thinking" block, which clients reject with
+              // "Content block is not a thinking block".
               hasContent = true;
-              if (currentBlockType !== 'redacted_thinking') {
+              if (currentBlockType !== 'thinking') {
                 if (currentBlockType !== null) {
                   output += `event: content_block_stop\ndata: {"type":"content_block_stop","index":${currentBlockIndex}}\n\n`;
                 }
                 currentBlockIndex++;
-                currentBlockType = 'redacted_thinking';
-                output += `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: currentBlockIndex, content_block: { type: 'redacted_thinking', data: '' } })}\n\n`;
+                currentBlockType = 'thinking';
+                output += `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: currentBlockIndex, content_block: { type: 'thinking', thinking: '' } })}\n\n`;
               }
               output += `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'signature_delta', signature: choice.delta.thinking_signature } })}\n\n`;
+            } else if (choice.delta?.redacted_thinking !== undefined) {
+              // Opaque encrypted thinking: complete at start, never gets deltas.
+              hasContent = true;
+              if (currentBlockType !== null) {
+                output += `event: content_block_stop\ndata: {"type":"content_block_stop","index":${currentBlockIndex}}\n\n`;
+              }
+              currentBlockIndex++;
+              currentBlockType = 'redacted_thinking';
+              output += `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: currentBlockIndex, content_block: { type: 'redacted_thinking', data: choice.delta.redacted_thinking } })}\n\n`;
             } else if (choice.delta?.content) {
               hasContent = true;
               accumulatedText += choice.delta.content;
               if (currentBlockType !== 'text') {
+                // The block that was open (the thinking block, usually) ends
+                // here. Its stop used to be left out, so the client saw a
+                // thinking block that never closed under the text.
+                if (currentBlockType !== null) {
+                  output += `event: content_block_stop\ndata: {"type":"content_block_stop","index":${currentBlockIndex}}\n\n`;
+                }
                 currentBlockIndex++;
                 currentBlockType = 'text';
                 output += `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: currentBlockIndex, content_block: { type: 'text', text: '' } })}\n\n`;
@@ -638,19 +730,42 @@ async function handleStreaming(
         });
 
         const readable = Readable.from(stream, { objectMode: true });
-        readable.on('error', (err) => {
-          // Prevent unhandledRejection from provider stream errors
-          if (!res.writableEnded) {
-            res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(err.message || err) } })}\n\n`);
-            res.end();
-          }
+        // Forward provider stream errors (e.g. retryable upstream 1305) to the
+        // outer for-loop catch so they can fall back to the next provider.
+        // The previous readable.on('error') handler wrote an `event: error`
+        // and ended `res` directly, which (a) swallowed the error and bypassed
+        // the fallback chain and (b) left the awaited Promise below pending
+        // forever, so billing/logUsage never ran for the failed request.
+        let settled = false;
+        const streamDone = new Promise<void>((resolve, reject) => {
+          const onStreamError = (err: any) => {
+            if (settled) return;
+            settled = true;
+            // An error after finish_reason was already forwarded is moot: the
+            // message is complete (message_delta + message_stop were sent), so
+            // end the stream normally instead of reporting a failure.
+            if (streamFinished) { resolve(); return; }
+            reject(err);
+          };
+          readable.on('error', onStreamError);
+          sseTransform.on('error', onStreamError);
+          sseTransform.on('end', () => {
+            if (!settled) { settled = true; resolve(); }
+          });
         });
         readable.pipe(sseTransform).pipe(res, { end: false });
 
-        await new Promise<void>((resolve, reject) => {
-          sseTransform.on('error', reject);
-          sseTransform.on('end', resolve);
-        });
+        let streamError: any = null; // upstream error raised after content was already delivered
+        try {
+          await streamDone;
+        } catch (err) {
+          // Nothing has reached the client yet, so it is safe to retry with
+          // the next provider: rethrow and let the outer catch handle it.
+          if (!hasContent) throw err;
+          // Part of the message was already delivered and can't be taken
+          // back: don't retry, finish this response with an error event.
+          streamError = err;
+        }
 
         // Snapshot disconnect state immediately after stream ends,
         // BEFORE res.end() triggers req 'close' event
@@ -661,6 +776,18 @@ async function handleStreaming(
         if (wasCancelled && !streamFinished) {
           status = 'cancelled';
           errorMessage = 'Client disconnected';
+        } else if (streamError && !streamFinished) {
+          // Upstream failed after part of the message was already delivered.
+          // Retrying would append a second answer to the same message, so
+          // close the open block and end this one with an error event.
+          status = 'error';
+          errorMessage = typeof streamError?.message === 'string' ? streamError.message : String(streamError);
+          if (hasToolCalls) errorMessage += ' (tool call arguments may be truncated)';
+          if (currentBlockType !== null) {
+            res.write(`event: content_block_stop\ndata: {"type":"content_block_stop","index":${currentBlockIndex}}\n\n`);
+            currentBlockType = null;
+          }
+          res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: errorMessage } })}\n\n`);
         } else if (!hasContent) {
           // Empty stream — no content was sent to client (regardless of whether
           // finish_reason arrived), safe to retry with next provider.
@@ -718,7 +845,9 @@ async function handleStreaming(
         }
 
         const latencyMs = Date.now() - startTime;
-        const model = resolveModel(body.model);
+        // Price and log by the model that actually served the request.
+        const servedModelId = entry.model?.model_id || body.model;
+        const model = resolveModel(servedModelId);
         const costCents = model ? toCents(calculateCost(totalUsage, model)) : 0;
 
         if (!wasCancelled) {
@@ -731,7 +860,7 @@ async function handleStreaming(
           }
           logUsage({
             userId: req.userId!, apiKeyId: req.apiKeyId || null,
-            modelId: body.model, providerId: entry.providerConfig.id,
+            modelId: servedModelId, providerId: entry.providerConfig.id,
             providerName: entry.providerConfig.name,
             providerModelId: entry.providerModelId, requestId,
             inputTokens: totalUsage.prompt_tokens, outputTokens: totalUsage.completion_tokens,
@@ -753,7 +882,7 @@ async function handleStreaming(
         }
         logUsage({
           userId: req.userId!, apiKeyId: req.apiKeyId || null,
-          modelId: body.model, providerId: entry.providerConfig.id,
+          modelId: servedModelId, providerId: entry.providerConfig.id,
           providerName: entry.providerConfig.name,
           providerModelId: entry.providerModelId, requestId,
           inputTokens: totalUsage.prompt_tokens, outputTokens: totalUsage.completion_tokens,
@@ -761,13 +890,20 @@ async function handleStreaming(
           cacheReadInputTokens: totalUsage.cache_read_input_tokens || 0,
           cacheCreationInputTokens: totalUsage.cache_creation_input_tokens || 0,
           costCents, latencyMs, ttftMs,
+          finishReason,
           status, errorMessage,
           ipAddress: req.ip || null, userAgent: req.headers['user-agent'] || null,
         });
         cleanup();
         return;
       } catch (err: any) {
-        if (clientDisconnected) break;
+        // If client disconnected, stop retrying. The aborted upstream request
+        // surfaces here as a stream error — that is a cancel, not a provider
+        // failure, so it must not be logged below as "All providers failed".
+        if (clientDisconnected) {
+          stoppedByClient = true;
+          break;
+        }
 
         const message = typeof err?.message === 'string' ? err.message : String(err);
         const pe: ProviderError = err?.retryable !== undefined ? err : {
@@ -791,14 +927,37 @@ async function handleStreaming(
       }
     }
 
-    // All providers failed
-    const errorEvent = {
-      type: 'error',
-      error: {
-        type: 'api_error',
-        message: `All providers failed: ${errors.map(e => e.message).join('; ')}`,
-      },
-    };
+    if (stoppedByClient) {
+      // The client went away before any content was delivered.
+      logUsage({
+        userId: req.userId!, apiKeyId: req.apiKeyId || null,
+        modelId: body.model,
+        providerId: lastFailedEntry?.providerConfig?.id || '',
+        providerName: lastFailedEntry?.providerConfig?.name || '',
+        providerModelId: lastFailedEntry?.providerModelId || body.model, requestId,
+        inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+        costCents: 0, latencyMs: Date.now() - startTime,
+        ttftMs: null,
+        finishReason: null,
+        status: 'cancelled', errorMessage: 'Client disconnected',
+        ipAddress: req.ip || null, userAgent: req.headers['user-agent'] || null,
+      });
+      return;
+    }
+
+    // All providers failed. The status line went out with the stream, so "the
+    // request is too long" can only be flagged in the error itself.
+    const tooLong = allTooLong(errors);
+    const errorEvent = tooLong
+      ? { type: 'error', error: { type: tooLong.type, message: tooLong.message } }
+      : {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          message: `All providers failed: ${errors.map(e => e.message).join('; ')}`,
+        },
+      };
     res.write(`event: error\ndata: ${JSON.stringify(errorEvent)}\n\n`);
     res.end();
 

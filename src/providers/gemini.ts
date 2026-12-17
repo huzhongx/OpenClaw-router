@@ -9,8 +9,9 @@ import type {
   ToolDef,
   StreamChunk,
   ProviderError,
+  RemoteModel,
 } from '../types';
-import { BaseProvider } from './base';
+import { BaseProvider, asNumber, asString, isContextOverflow } from './base';
 
 // Google Gemini API format conversion
 // https://ai.google.dev/api/generate-content
@@ -50,12 +51,36 @@ export class GeminiProvider extends BaseProvider {
     if (request.tools?.length) body.tools = this.convertTools(request.tools);
 
     const url = `${this.baseUrl}/models/${request.model}:streamGenerateContent?alt=sse&key=${this.apiKey}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: this.mergeSignal(signal),
-    });
+    // Same connect-only timeout as the OpenAI/Anthropic adapters: it covers
+    // fetch() only, never the stream reader. mergeSignal() used to keep the
+    // timer running for the whole stream, so any response longer than
+    // timeout_ms was aborted mid-flight.
+    const CONNECT_TIMEOUT = Math.min(120_000, this.timeout);
+    const connectController = new AbortController();
+    const connectTimer = setTimeout(() => connectController.abort(), CONNECT_TIMEOUT);
+    let res: Response;
+    try {
+      const fetchSignal = signal
+        ? AbortSignal.any([signal, connectController.signal])
+        : connectController.signal;
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: fetchSignal,
+      });
+    } catch (err: any) {
+      clearTimeout(connectTimer);
+      if (connectController.signal.aborted && !signal?.aborted) {
+        const pe = new Error(`Upstream connection timeout (${Math.round(CONNECT_TIMEOUT / 1000)}s)`) as Error & ProviderError;
+        pe.status = 504;
+        pe.retryable = true;
+        pe.code = 'upstream_timeout';
+        throw pe;
+      }
+      throw err;
+    }
+    clearTimeout(connectTimer);
 
     if (!res.ok) {
       throw await this.handleError(res);
@@ -158,6 +183,40 @@ export class GeminiProvider extends BaseProvider {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * GET {baseUrl}/models, keyed the same way as generateContent. The response
+   * mixes chat models with embeddings, TTS, … — only models that support
+   * generateContent are returned. Pages with nextPageToken; 1000 is the max page size.
+   */
+  async listModels(): Promise<RemoteModel[]> {
+    const out: RemoteModel[] = [];
+    const seen = new Set<string>();
+    let pageToken = '';
+    for (let page = 0; page < 5; page++) {
+      const query = new URLSearchParams({ pageSize: '1000' });
+      if (pageToken) query.set('pageToken', pageToken);
+      if (this.apiKey) query.set('key', this.apiKey);
+      const data = await this.fetchModelList(`${this.baseUrl}/models?${query}`, { 'Content-Type': 'application/json' });
+      if (!Array.isArray(data?.models)) throw new Error('unrecognized response: no model list');
+      for (const item of data.models) {
+        const methods: unknown[] = Array.isArray(item?.supportedGenerationMethods) ? item.supportedGenerationMethods : [];
+        if (methods.length && !methods.includes('generateContent')) continue;
+        const id = (asString(item?.name) || '').replace(/^models\//, '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          displayName: asString(item.displayName),
+          contextWindow: asNumber(item.inputTokenLimit),
+          maxOutputTokens: asNumber(item.outputTokenLimit),
+        });
+      }
+      pageToken = asString(data.nextPageToken) || '';
+      if (!pageToken) break;
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
   }
 
   private convertRequest(request: ProviderRequest): { systemInstruction?: any; contents: any[] } {
@@ -319,7 +378,8 @@ export class GeminiProvider extends BaseProvider {
     const err = new Error(message) as Error & ProviderError;
     err.status = res.status;
     err.code = code;
-    err.retryable = res.status === 429 || res.status >= 500;
+    // Too long for this model is retryable too: the next one may have a larger window.
+    err.retryable = res.status === 429 || res.status >= 500 || isContextOverflow(message, code);
     throw err;
   }
 }

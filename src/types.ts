@@ -64,6 +64,9 @@ export interface ModelRow {
   supports_vision: number;
   supports_json_mode: number;
   is_active: number;
+  tier?: 'heavy' | 'light' | null;
+  tier_rank?: number;
+  context_window?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -141,6 +144,8 @@ export interface ProviderMessage {
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   name?: string;
+  // Anthropic prompt-cache breakpoint of a tool result ("tool" role)
+  cache_control?: { type: 'ephemeral' };
 }
 
 export interface ContentPart {
@@ -163,6 +168,8 @@ export interface ToolDef {
     name: string;
     description?: string;
     parameters?: Record<string, any>;
+    // Anthropic prompt-cache breakpoint on a tool definition; other APIs drop it
+    cache_control?: any;
   };
 }
 
@@ -219,7 +226,10 @@ export interface StreamChunk {
       content?: string;
       tool_calls?: Partial<ToolCall>[];
       thinking?: string;
+      // the thinking block's signature (Anthropic signature_delta)
       thinking_signature?: string;
+      // opaque encrypted thinking (Anthropic redacted_thinking block); complete as is
+      redacted_thinking?: string;
     };
     finish_reason: string | null;
   }>;
@@ -267,6 +277,57 @@ export interface ScoredModel {
   supportsTools: boolean;
   supportsVision: boolean;
   supportsJsonMode: boolean;
+  // model "auto" tier, or null when the model is not in the auto pool
+  tier: 'heavy' | 'light' | null;
+  // position among the models of the same tier (lower first)
+  tierRank: number;
+  // context window in tokens, or null when unknown
+  contextWindow: number | null;
+}
+
+// --- Model discovery ---
+// One entry of a provider's "list models" response, normalised by the adapter.
+export interface RemoteModel {
+  // id exactly as the provider names it (what goes into provider_model_id)
+  id: string;
+  displayName?: string;
+  ownedBy?: string;
+  createdAt?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  // USD per token; only set when the provider publishes pricing (e.g. OpenRouter)
+  inputPricePerToken?: number;
+  outputPricePerToken?: number;
+}
+
+export interface ProviderSyncState {
+  id: string;
+  name: string;
+  type: string;
+  is_active: number;
+  synced_at: string | null;
+  attempted_at: string | null;
+  model_count: number;
+  error: string | null;
+}
+
+export interface DiscoveredModel {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  provider_type: string;
+  model_id: string;
+  display_name: string | null;
+  meta: Omit<RemoteModel, 'id' | 'displayName'> | null;
+  // 'ignored' hides the model from the "new models" list; "added" is not a
+  // status — it is derived from the `models` table (router_model_id).
+  status: 'pending' | 'ignored';
+  // 0 = absent from the provider's latest successful listing
+  listed: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  // models.model_id of a routable row for this upstream model, if there is one
+  router_model_id: string | null;
 }
 
 // --- Express request augmentation ---

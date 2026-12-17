@@ -18,11 +18,14 @@ router.get('/', (req: Request, res: Response) => {
   const dateFrom = req.query.date_from as string;
   const dateTo = req.query.date_to as string;
   const minLatency = parseInt(req.query.min_latency as string) || 0;
+  // heavy|light — only requests routed through model "auto" carry a tier
+  const routeTier = req.query.route_tier as string;
 
   const conditions: string[] = [];
   const params: any[] = [];
 
   if (modelId) { conditions.push('ul.model_id = ?'); params.push(modelId); }
+  if (routeTier) { conditions.push('ul.route_tier = ?'); params.push(routeTier); }
   if (userId) { conditions.push('ul.user_id = ?'); params.push(userId); }
   if (provider) { conditions.push('ul.provider_name = ?'); params.push(provider); }
   if (status) { conditions.push('ul.status = ?'); params.push(status); }

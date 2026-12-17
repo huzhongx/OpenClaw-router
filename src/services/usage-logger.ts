@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/connection';
 import type { TokenUsage } from '../types';
+import { takeRouteDecision } from './task-tier';
 
 interface UsageLogRecord {
   userId: string;
@@ -19,6 +20,10 @@ interface UsageLogRecord {
   // full input_tokens for now — the cache_* fields are diagnostic only.
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
+  // model "auto" routing decision; picked up from task-tier by request id
+  routeTier?: string | null;
+  routeSource?: string | null;
+  routeReason?: string | null;
   costCents: number;
   latencyMs: number;
   ttftMs?: number | null;
@@ -45,7 +50,10 @@ export function initUsageLogger(): void {
 }
 
 export function logUsage(record: UsageLogRecord): void {
-  queue.push({ ...record, id: uuidv4() });
+  // Requests routed through model "auto" register their tier decision under
+  // the request id; pick it up here so every call site gets it for free.
+  const route = takeRouteDecision(record.requestId);
+  queue.push({ ...record, ...(route || {}), id: uuidv4() });
   if (queue.length >= MAX_QUEUE_SIZE) {
     flush();
   }
@@ -74,8 +82,9 @@ function flushBatch(batch: (UsageLogRecord & { id: string })[]): void {
         request_id, input_tokens, output_tokens, total_tokens, cost_cents, latency_ms,
         status, error_message, ip_address, user_agent, created_at,
         provider_name, ttft_ms, finish_reason,
-        cache_read_input_tokens, cache_creation_input_tokens)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_read_input_tokens, cache_creation_input_tokens,
+        route_tier, route_source, route_reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     // Insert one record at a time, no transaction wrapper. better-sqlite3
@@ -91,7 +100,8 @@ function flushBatch(batch: (UsageLogRecord & { id: string })[]): void {
           r.requestId, r.inputTokens, r.outputTokens, r.totalTokens, r.costCents, r.latencyMs,
           r.status, r.errorMessage, r.ipAddress, r.userAgent, ts,
           r.providerName, r.ttftMs ?? null, r.finishReason ?? null,
-          r.cacheReadInputTokens ?? 0, r.cacheCreationInputTokens ?? 0
+          r.cacheReadInputTokens ?? 0, r.cacheCreationInputTokens ?? 0,
+          r.routeTier ?? null, r.routeSource ?? null, r.routeReason ?? null
         );
       } catch (err: any) {
         console.warn('Dropped usage log row', r.id, '—', err?.code || err?.message || 'unknown');

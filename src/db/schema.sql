@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS models (
   supports_vision     INTEGER NOT NULL DEFAULT 0,
   supports_json_mode  INTEGER NOT NULL DEFAULT 0,
   is_active           INTEGER NOT NULL DEFAULT 1,
+  -- Tier for model "auto": 'heavy' (planning / hard tasks) or 'light'
+  -- (execution / simple tasks). NULL = not part of the auto pool.
+  tier                TEXT,
+  -- Where the model sits among the models of its tier when "auto" picks one (lower comes first).
+  tier_rank           INTEGER NOT NULL DEFAULT 100,
+  -- Context window in tokens, when known. "auto" skips a model that cannot hold the request;
+  -- NULL = fall back to what the provider's model list reported.
+  context_window      INTEGER,
   created_at          TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -109,6 +117,14 @@ CREATE TABLE IF NOT EXISTS usage_logs (
   cost_cents          INTEGER NOT NULL DEFAULT 0,
   latency_ms          INTEGER,
   ttft_ms             INTEGER,
+  -- Written by usage-logger; also added to older DBs by connection.ts
+  finish_reason       TEXT,
+  cache_read_input_tokens    INTEGER NOT NULL DEFAULT 0,
+  cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+  -- model "auto": which tier was chosen, by which signal, and why
+  route_tier          TEXT,
+  route_source        TEXT,
+  route_reason        TEXT,
   status              TEXT NOT NULL DEFAULT 'success',
   error_message       TEXT,
   ip_address          TEXT,
@@ -153,4 +169,30 @@ CREATE TABLE IF NOT EXISTS routing_config (
   key       TEXT PRIMARY KEY,
   value     TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- What a provider's "list models" endpoint offered, as of its last successful
+-- sync. Filled only by model discovery: a discovered model becomes routable
+-- when a person confirms its price and tier, which creates a row in `models`
+-- (the link is read from there, not stored here).
+CREATE TABLE IF NOT EXISTS discovered_models (
+  id              TEXT PRIMARY KEY,
+  provider_id     TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  model_id        TEXT NOT NULL,              -- id as the provider names it
+  display_name    TEXT,
+  meta_json       TEXT,                       -- limits / upstream pricing, when known
+  status          TEXT NOT NULL DEFAULT 'pending',   -- pending | ignored
+  listed          INTEGER NOT NULL DEFAULT 1, -- 0 = gone from the latest listing
+  first_seen_at   TEXT NOT NULL,
+  last_seen_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_discovered_models_provider_model ON discovered_models(provider_id, model_id);
+
+-- Outcome of the latest listing attempt per provider.
+CREATE TABLE IF NOT EXISTS model_sync_state (
+  provider_id  TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+  synced_at    TEXT,                           -- last successful listing
+  attempted_at TEXT NOT NULL,
+  model_count  INTEGER NOT NULL DEFAULT 0,
+  error        TEXT                           -- failure of the latest attempt, if any
 );

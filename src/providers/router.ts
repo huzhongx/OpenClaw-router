@@ -6,7 +6,13 @@ import { BaseProvider } from './base';
 import { getDefaultStrategy, isAutoRoutingEnabled } from '../services/auto-routing';
 import { decrypt } from '../services/encryption';
 
-function rowToProviderConfig(row: ProviderRow): ProviderConfig {
+/**
+ * The credentials and base URL a request to this provider will actually use:
+ * the stored key, then the type-level env key (OPENAI_API_KEY, …), then
+ * PROVIDER_<NAME>_API_KEY / PROVIDER_<NAME>_BASE_URL. Exported so model
+ * discovery lists models with the same access chat requests get.
+ */
+export function rowToProviderConfig(row: ProviderRow): ProviderConfig {
   let apiKey = row.api_key ? decrypt(row.api_key) : '';
 
   // Environment variable overrides

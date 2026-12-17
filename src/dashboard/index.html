@@ -517,6 +517,14 @@
       text-align: center; color: var(--text-muted); padding: 60px 20px;
       font-size: 14px;
     }
+    /* model "auto" task tier: heavy = planning / hard tasks, light = execution */
+    .tier-badge {
+      display: inline-block; padding: 1px 8px; border-radius: 10px;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.3px;
+      background: color-mix(in srgb, currentColor 12%, transparent);
+    }
+    .tier-badge.heavy { color: var(--accent-purple); }
+    .tier-badge.light { color: var(--accent-green); }
 
     /* ==================== Route Card ==================== */
     .route-entry {
@@ -1400,34 +1408,82 @@ async function deleteProvider(id) {
 }
 
 // ==================== Models ====================
+// One provider at a time: the page lists the providers, and a provider's
+// models — discovered and configured — are shown only once it is clicked.
 async function renderModels() {
   const c = document.getElementById('mainContent');
   c.innerHTML = '<h1>Loading...</h1>';
-  const [data, provData] = await Promise.all([api('/admin/models'), api('/admin/providers')]);
+  // A failing discovery endpoint must not take the Models page down with it.
+  const [data, provData, discData] = await Promise.all([
+    api('/admin/models'), api('/admin/providers'), api('/admin/model-discovery').catch(() => null),
+  ]);
+  window._discData = discData;
 
-  const filterProvider = window._modelsFilterProvider || '';
   const allModels = data.models || [];
   const providers = provData.providers || [];
-
-  const providerNames = [...new Set(allModels.map(m => m.provider_name).filter(Boolean))].sort();
-  const filtered = filterProvider ? allModels.filter(m => m.provider_name === filterProvider) : allModels;
+  // Forget a selection whose provider no longer exists.
+  const picked = window._modelsFilterProvider || '';
+  const selected = providers.some(p => p.name === picked) ? picked : '';
+  window._modelsFilterProvider = selected;
 
   c.innerHTML = `
-    <div class="header"><h1>Models (${filtered.length}/${allModels.length})</h1><button class="btn primary" onclick="showCreateModelModal()"><i data-lucide="plus" style="width:16px;height:16px"></i> Add Model</button></div>
-    <div class="toolbar">
-      <select style="min-width:180px" onchange="window._modelsFilterProvider=this.value;renderModels()">
-        <option value="">All Providers</option>
-        ${providerNames.map(n => `<option value="${esc(n)}" ${filterProvider === n ? 'selected' : ''}>${esc(n)} (${allModels.filter(m=>m.provider_name===n).length})</option>`).join('')}
-      </select>
-    </div>
-    <div class="table-wrap glass-static" style="padding:4px;max-height:70vh;overflow:auto">
+    <div class="header"><h1>Models${selected ? ` — ${esc(selected)}` : ''}</h1><div style="display:flex;gap:8px">
+      <button class="btn" onclick="syncProviderModels()">Sync all providers</button>
+      <button class="btn primary" onclick="showCreateModelModal()"><i data-lucide="plus" style="width:16px;height:16px"></i> Add Model</button>
+    </div></div>
+    ${_providerChipsHtml(providers, allModels, discData, selected)}
+    ${selected ? _discSectionHtml(discData, selected) + _modelsTableHtml(allModels.filter(m => m.provider_name === selected)) : _noProviderHintHtml(discData)}
+  `;
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function _selectModelsProvider(i) {
+  window._modelsFilterProvider = (window._modelsProviderNames || [])[i] || '';
+  renderModels();
+}
+
+function _providerChipsHtml(providers, allModels, disc, selected) {
+  const discovered = (disc && disc.models) || [];
+  const rows = (providers.length ? providers : ((disc && disc.providers) || [])).map(p => ({
+    name: p.name,
+    added: allModels.filter(m => m.provider_name === p.name).length,
+    fresh: discovered.filter(d => d.provider_name === p.name && d.status === 'pending' && d.listed && !d.router_model_id).length,
+    inactive: !p.is_active,
+  }));
+  // Chips call back by index, so a provider name never has to be quoted inside an attribute.
+  window._modelsProviderNames = rows.map(r => r.name);
+  if (!rows.length) return '<div style="font-size:12px;color:var(--text-muted);padding:4px 0 16px">No providers yet. Add one on the Providers page.</div>';
+  return `<div class="toolbar" style="align-items:center;margin-bottom:12px">
+    <span style="font-size:12px;color:var(--text-muted)">Provider</span>
+    ${rows.map((r, i) => `<button class="btn sm${r.name === selected ? ' primary' : ''}" onclick="_selectModelsProvider(${i})" title="${r.added} configured, ${r.fresh} waiting to be confirmed">${esc(r.name)} <span style="opacity:0.65">(${r.added}${r.fresh ? ` · ${r.fresh} new` : ''})</span>${r.inactive ? ' <span style="opacity:0.6">off</span>' : ''}</button>`).join('')}
+  </div>`;
+}
+
+function _noProviderHintHtml(disc) {
+  const failed = disc ? (disc.providers || []).filter(p => p.error) : [];
+  const autoSync = disc ? (disc.auto_sync_hours ? `Automatic sync every ${disc.auto_sync_hours} h.` : 'Automatic sync is off.') : '';
+  return `<div style="font-size:13px;color:var(--text-muted);padding:4px 0 24px;line-height:1.7">
+    Click a provider to see its models. The bracket shows configured models, then models discovered upstream that wait to be confirmed.
+    ${autoSync}
+    ${failed.length ? ` Sync failed for ${failed.map(p => `<strong>${esc(p.name)}</strong>`).join(', ')} — open the provider for details.` : ''}
+  </div>`;
+}
+
+function _modelsTableHtml(models) {
+  const caption = '<div style="font-size:12px;color:var(--text-secondary);margin:4px 0 6px"><strong style="color:var(--text-primary)">Configured models</strong> — routable through the API</div>';
+  if (!models.length) return `${caption}<div style="font-size:12px;color:var(--text-muted);padding:2px 0 24px">None on this provider yet.</div>`;
+  return `${caption}<div class="table-wrap glass-static" style="padding:4px;max-height:70vh;overflow:auto">
     <table>
-      <tr><th>Model ID</th><th>Display Name</th><th>Provider</th><th>Provider Model</th><th>Input $/1K</th><th>Output $/1K</th><th>Capabilities</th><th>Status</th><th>Actions</th></tr>
-      ${filtered.slice(0, 500).map(m => `
+      <tr><th>Model ID</th><th>Display Name</th><th>Provider</th><th>Provider Model</th><th>Input $/1K</th><th>Output $/1K</th><th>Capabilities</th><th>Auto Tier</th><th title="Position among the models of the same tier; model &quot;auto&quot; tries the lower number first">Order</th><th title="Context window in tokens. &quot;auto&quot; skips a model that cannot hold the request">Window</th><th>Status</th><th>Actions</th></tr>
+      ${models.slice(0, 500).map(m => {
+        // every provider serving this id, in fallback order, once there is more than one
+        const serving = (((window._discData && window._discData.router_models) || []).find(r => r.model_id === m.model_id) || { providers: [] }).providers;
+        const servedBy = serving.length > 1 ? serving.join(' → ') : m.provider_name;
+        return `
         <tr>
           <td><code>${esc(m.model_id)}</code></td>
           <td style="color:var(--text-primary);font-weight:500">${esc(m.display_name)}</td>
-          <td>${esc(m.provider_name)}</td>
+          <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(servedBy)}">${esc(servedBy)}</td>
           <td style="max-width:150px;overflow:hidden;color:var(--text-muted);font-size:12px">${esc(m.provider_model_id)}</td>
           <td>${m.input_price_per_1k ?? '-'}</td>
           <td>${m.output_price_per_1k ?? '-'}</td>
@@ -1436,37 +1492,43 @@ async function renderModels() {
             ${m.supports_vision ? '<span style="color:var(--accent-blue)">V</span> ' : ''}
             ${m.supports_json_mode ? '<span style="color:var(--accent-purple)">J</span> ' : ''}
           </td>
+          <td>${m.tier ? `<span class="tier-badge ${m.tier}" title="${m.tier === 'heavy' ? 'heavy: planning / hard tasks' : 'light: execution / simple tasks'}">${m.tier}</span>` : '<span style="color:var(--text-muted)">-</span>'}</td>
+          <td>${m.tier ? (m.tier_rank ?? 100) : '<span style="color:var(--text-muted)">-</span>'}</td>
+          <td style="color:var(--text-muted);font-size:12px">${m.context_window ? fmtM(m.context_window) : '<span title="Not set on this model: model &quot;auto&quot; uses what the provider listed, if anything.">auto</span>'}</td>
           <td>${statusBadge(m.is_active)}</td>
           <td>
             <button class="btn sm" onclick="showEditModelModal(${JSON.stringify(m).replace(/"/g, '&quot;')})">Edit</button>
             <button class="btn sm danger" onclick="deleteModel('${m.id}')">Del</button>
           </td>
         </tr>
-      `).join('')}
-      ${filtered.length > 500 ? `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:12px">Showing 500 of ${filtered.length} models. Use provider filter to narrow results.</td></tr>` : ''}
+      `;}).join('')}
+      ${models.length > 500 ? `<tr><td colspan="12" style="text-align:center;color:var(--text-muted);padding:12px">Showing 500 of ${models.length} models.</td></tr>` : ''}
     </table>
-    </div>
-  `;
-  if (typeof lucide !== 'undefined') lucide.createIcons();
+  </div>`;
 }
 
 async function showCreateModelModal() {
   const providers = await api('/admin/providers');
   openModal(`
     <h2>Add Model</h2>
-    <div class="field"><label>Model ID (exposed to users)</label><input id="mModelId" placeholder="e.g. gpt-4o"></div>
-    <div class="field"><label>Display Name</label><input id="mModelName"></div>
-    <div class="field"><label>Provider</label><select id="mModelProvider">${providers.providers.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Model ID (exposed to users)</label><input id="mModelId" placeholder="e.g. gpt-4o" oninput="_manualModelIdChanged()"><div id="mModelIdNote" style="font-size:12px;margin-top:6px;line-height:1.6"></div></div>
+    <div class="field"><label>Provider</label><select id="mModelProvider" onchange="_manualModelIdChanged()">${providers.providers.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
     <div class="field"><label>Provider Model ID</label><input id="mModelProviderId"></div>
-    <div class="field"><label>Input Price / 1K tokens ($)</label><input id="mModelInputPrice" type="number" step="0.0001" value="0"></div>
-    <div class="field"><label>Output Price / 1K tokens ($)</label><input id="mModelOutputPrice" type="number" step="0.0001" value="0"></div>
-    <div class="field" style="display:flex;gap:16px;flex-wrap:wrap">
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelTools" style="width:16px;height:16px"> Supports Tools</label>
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelVision" style="width:16px;height:16px"> Supports Vision</label>
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelJson" style="width:16px;height:16px"> Supports JSON Mode</label>
+    <div id="mModelOwnFields">
+      <div class="field"><label>Display Name</label><input id="mModelName"></div>
+      <div class="field"><label>Input Price / 1K tokens ($)</label><input id="mModelInputPrice" type="number" step="0.0001" value="0"></div>
+      <div class="field"><label>Output Price / 1K tokens ($)</label><input id="mModelOutputPrice" type="number" step="0.0001" value="0"></div>
+      <div class="field" style="display:flex;gap:16px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelTools" style="width:16px;height:16px"> Supports Tools</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelVision" style="width:16px;height:16px"> Supports Vision</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelJson" style="width:16px;height:16px"> Supports JSON Mode</label>
+      </div>
+      <div class="field"><label>Auto Tier (for <code>model="auto"</code>)</label><select id="mModelTier"><option value="">Not in the auto pool</option><option value="heavy">heavy — planning / hard tasks</option><option value="light">light — execution / simple tasks</option></select></div>
     </div>
+    <div id="mModelError" style="color:var(--accent-red);font-size:13px"></div>
     <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="createModel()">Add</button></div>
   `);
+  _manualModelIdChanged();
 }
 
 async function createModel() {
@@ -1475,14 +1537,45 @@ async function createModel() {
     display_name: document.getElementById('mModelName').value,
     provider_id: document.getElementById('mModelProvider').value,
     provider_model_id: document.getElementById('mModelProviderId').value,
-    input_price_per_1k: parseFloat(document.getElementById('mModelInputPrice').value),
-    output_price_per_1k: parseFloat(document.getElementById('mModelOutputPrice').value),
+    input_price_per_1k: parseFloat(document.getElementById('mModelInputPrice').value) || 0,
+    output_price_per_1k: parseFloat(document.getElementById('mModelOutputPrice').value) || 0,
     supports_tools: document.getElementById('mModelTools').checked,
     supports_vision: document.getElementById('mModelVision').checked,
     supports_json_mode: document.getElementById('mModelJson').checked,
+    tier: document.getElementById('mModelTier').value || null,
   };
-  await api('/admin/models', { method: 'POST', body: JSON.stringify(body) });
+  const res = await api('/admin/models', { method: 'POST', body: JSON.stringify(body) });
+  const errEl = document.getElementById('mModelError');
+  if (res.error) { if (errEl) errEl.textContent = res.error.message; return; }
   closeModal(); renderModels();
+}
+
+// An id that already exists is not an error: the new provider becomes the next
+// fallback of that model, which keeps its price and tier. Say so before the
+// form is submitted, and hide the fields that would not apply.
+function _modelIdChanged(inputId, noteId, ownId, providerName) {
+  const input = document.getElementById(inputId);
+  const note = document.getElementById(noteId);
+  const own = document.getElementById(ownId);
+  if (!input || !note) return;
+  const known = ((window._discData && window._discData.router_models) || []).find(r => r.model_id === input.value.trim());
+  if (known) {
+    note.innerHTML = `<span style="color:var(--accent-yellow)">This id already exists, served by ${known.providers.map(esc).join(', ')}. Adding ${esc(providerName)} makes it the next fallback for this id. Price and tier stay as they are.</span>`;
+    if (own) own.style.display = 'none';
+  } else {
+    note.textContent = '';
+    if (own) own.style.display = '';
+  }
+}
+
+function _manualModelIdChanged() {
+  const sel = document.getElementById('mModelProvider');
+  const name = sel && sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : '';
+  _modelIdChanged('mModelId', 'mModelIdNote', 'mModelOwnFields', name);
+}
+
+function _discModelIdChanged() {
+  _modelIdChanged('dModelId', 'dModelIdNote', 'dModelOwnFields', window._discDialogProvider || 'this provider');
 }
 
 function showEditModelModal(m) {
@@ -1496,28 +1589,200 @@ function showEditModelModal(m) {
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelVision" ${m.supports_vision ? 'checked' : ''} style="width:16px;height:16px"> Supports Vision</label>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="mModelJson" ${m.supports_json_mode ? 'checked' : ''} style="width:16px;height:16px"> Supports JSON Mode</label>
     </div>
+    <div class="field"><label>Auto Tier (for <code>model="auto"</code>)</label><select id="mModelTier">
+      <option value="" ${!m.tier ? 'selected' : ''}>Not in the auto pool</option>
+      <option value="heavy" ${m.tier === 'heavy' ? 'selected' : ''}>heavy — planning / hard tasks</option>
+      <option value="light" ${m.tier === 'light' ? 'selected' : ''}>light — execution / simple tasks</option>
+    </select></div>
+    <div class="field"><label>Order within the tier (lower comes first)</label><input id="mModelRank" type="number" min="0" max="99999" value="${m.tier_rank ?? 100}"></div>
+    <div class="field"><label>Context window (tokens)</label><input id="mModelWindow" type="number" min="1" placeholder="leave empty to use what the provider reported" value="${m.context_window ?? ''}"></div>
     <div class="field"><label>Active</label><select id="mModelActive"><option value="1" ${m.is_active ? 'selected' : ''}>Yes</option><option value="0" ${!m.is_active ? 'selected' : ''}>No</option></select></div>
+    <div id="mModelEditError" style="color:var(--accent-red);font-size:13px"></div>
     <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="updateModel('${m.id}')">Save</button></div>
   `);
 }
 
 async function updateModel(id) {
+  const rank = parseInt(document.getElementById('mModelRank').value, 10);
+  const window_ = parseInt(document.getElementById('mModelWindow').value, 10);
   const body = {
     display_name: document.getElementById('mModelName').value,
-    input_price_per_1k: parseFloat(document.getElementById('mModelInputPrice').value),
-    output_price_per_1k: parseFloat(document.getElementById('mModelOutputPrice').value),
+    input_price_per_1k: parseFloat(document.getElementById('mModelInputPrice').value) || 0,
+    output_price_per_1k: parseFloat(document.getElementById('mModelOutputPrice').value) || 0,
     supports_tools: document.getElementById('mModelTools').checked,
     supports_vision: document.getElementById('mModelVision').checked,
     supports_json_mode: document.getElementById('mModelJson').checked,
     is_active: document.getElementById('mModelActive').value === '1',
+    tier: document.getElementById('mModelTier').value || null,
+    tier_rank: Number.isFinite(rank) ? rank : 100,
+    // empty clears the model's own value
+    context_window: Number.isFinite(window_) && window_ > 0 ? window_ : null,
   };
-  await api(`/admin/models/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+  const res = await api(`/admin/models/${id}`, { method: 'PUT', body: JSON.stringify(body) });
+  const errEl = document.getElementById('mModelEditError');
+  if (res.error) { if (errEl) errEl.textContent = res.error.message; return; }
   closeModal(); renderModels();
 }
 
 async function deleteModel(id) {
   if (!confirm('Delete this model?')) return;
   await api(`/admin/models/${id}`, { method: 'DELETE' });
+  renderModels();
+}
+
+// ==================== Model discovery ====================
+// What the providers currently offer (GET /admin/model-discovery). Nothing
+// here is routable until someone sets its price and tier ("Add").
+// esc() leaves quotes alone, so attributes get their own escaping: upstream
+// model names are third-party text.
+function _escAttr(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function _fmtPer1k(perToken) {
+  return '$' + Number((perToken * 1000).toPrecision(4));
+}
+
+function _discDetailsHtml(meta) {
+  const m = meta || {};
+  const parts = [];
+  if (m.contextWindow) parts.push(fmtM(m.contextWindow) + ' ctx');
+  if (m.maxOutputTokens) parts.push(fmtM(m.maxOutputTokens) + ' out');
+  if (m.inputPricePerToken || m.outputPricePerToken) {
+    parts.push('upstream price ' + _fmtPer1k(m.inputPricePerToken || 0) + ' in / ' + _fmtPer1k(m.outputPricePerToken || 0) + ' out per 1K');
+  }
+  return parts.length ? esc(parts.join(' · ')) : '-';
+}
+
+function _discStateHtml(p) {
+  let state;
+  if (p.error) state = '<span style="color:var(--accent-red)">failed: ' + esc(p.error) + '</span>';
+  else if (p.synced_at) state = '<span style="color:var(--accent-green)">' + p.model_count + ' models</span>';
+  else state = '<span style="color:var(--text-muted)">not synced yet</span>';
+  return `<div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);flex-wrap:wrap">
+    <span style="color:var(--text-primary)">${esc(p.name)}</span> <code>${esc(p.type)}</code>${p.is_active ? '' : ' <span style="color:var(--text-muted)">(inactive)</span>'}
+    — ${state}${p.attempted_at ? ` <span style="color:var(--text-muted)">${fmtBeijing(p.attempted_at, 'short')}</span>` : ''}
+    <button class="btn sm" onclick="syncProviderModels('${p.id}')">Sync</button>
+  </div>`;
+}
+
+function _discRowHtml(d) {
+  const actions = [];
+  if (d.router_model_id) actions.push('<span style="color:var(--text-muted)">added as <code>' + esc(d.router_model_id) + '</code></span>');
+  if (!d.router_model_id && d.listed) actions.push(`<button class="btn sm primary" onclick="showConfirmDiscoveredModal('${d.id}')">Add</button>`);
+  if (d.status === 'ignored') actions.push(`<button class="btn sm" onclick="setDiscoveredIgnored('${d.id}', false)">Unignore</button>`);
+  else if (d.listed && !d.router_model_id) actions.push(`<button class="btn sm" onclick="setDiscoveredIgnored('${d.id}', true)">Ignore</button>`);
+  const name = d.display_name && d.display_name !== d.model_id ? ` <span style="color:var(--text-muted)">${esc(d.display_name)}</span>` : '';
+  const gone = d.listed ? '' : ' <span style="color:var(--accent-yellow)">no longer listed</span>';
+  return `<tr>
+    <td>${esc(d.provider_name)}</td>
+    <td><code>${esc(d.model_id)}</code>${name}${gone}</td>
+    <td style="color:var(--text-muted);font-size:12px">${_discDetailsHtml(d.meta)}</td>
+    <td style="color:var(--text-muted);font-size:12px">${fmtBeijing(d.first_seen_at, 'short')}</td>
+    <td style="white-space:nowrap"><div style="display:flex;gap:6px;align-items:center">${actions.join('')}</div></td>
+  </tr>`;
+}
+
+function _discSectionHtml(disc, filterProvider) {
+  if (!disc) return '';
+  const showIgnored = !!window._discShowIgnored;
+  const inFilter = (name) => !filterProvider || name === filterProvider;
+  const all = disc.models || [];
+  const providers = (disc.providers || []).filter(p => inFilter(p.name));
+  // "new" = offered upstream, not ignored, and not routable yet
+  const isNew = (d) => d.status === 'pending' && d.listed && !d.router_model_id;
+  const rows = all.filter(d => inFilter(d.provider_name) && (showIgnored ? d.status === 'ignored' : isNew(d)));
+  const ignoredCount = all.filter(d => inFilter(d.provider_name) && d.status === 'ignored').length;
+  const unlisted = (disc.unlisted || []).filter(u => inFilter(u.provider_name));
+  const emptyText = showIgnored
+    ? 'No ignored models.'
+    : providers.some(p => p.synced_at) ? 'No new models. Click Sync to query the providers again.' : 'Not synced yet. Click Sync all providers to query them.';
+  const table = rows.length
+    ? `<div class="table-wrap" style="padding:2px;max-height:340px;overflow:auto"><table style="font-size:13px"><tr><th>Provider</th><th>Model</th><th>Details</th><th>First seen</th><th></th></tr>${rows.map(_discRowHtml).join('')}</table></div>`
+    : `<div style="font-size:12px;color:var(--text-muted);padding:6px 0">${emptyText}</div>`;
+  return `<div class="card glass-static" style="padding:16px 20px;margin-bottom:20px">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+      <strong>Discovered models</strong>
+      <span style="font-size:12px;color:var(--text-muted)">What ${esc(filterProvider)} currently offers. Set price and tier before a model can be routed.</span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">${providers.map(_discStateHtml).join('')}</div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary)">
+      <span id="discSyncStatus">${disc.auto_sync_hours ? 'Automatic sync every ' + disc.auto_sync_hours + ' h' : 'Automatic sync is off'}</span>
+      ${ignoredCount ? `<button class="btn sm" onclick="window._discShowIgnored=!window._discShowIgnored;renderModels()">${showIgnored ? 'Back to new models' : 'Show ignored (' + ignoredCount + ')'}</button>` : ''}
+    </div>
+    ${unlisted.length ? `<div style="font-size:12px;color:var(--accent-yellow);margin-top:8px">Configured in the router, but not in the provider's model list: ${unlisted.map(u => `<code>${esc(u.model_id)}</code> (${esc(u.provider_name)})`).join(', ')}</div>` : ''}
+    <div style="margin-top:8px">${table}</div>
+  </div>`;
+}
+
+async function syncProviderModels(providerId) {
+  const status = document.getElementById('discSyncStatus');
+  if (status) status.textContent = 'Syncing…';
+  try {
+    const res = await api('/admin/model-discovery/sync', {
+      method: 'POST',
+      body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
+    });
+    if (res.error) { if (status) status.textContent = res.error.message; return; }
+    renderModels();
+  } catch (e) {
+    // api() throws after a 401 (the login screen is already up); anything else is a network error
+    if (status && document.getElementById('discSyncStatus') === status) status.textContent = 'Sync failed';
+  }
+}
+
+function showConfirmDiscoveredModal(id) {
+  const d = ((window._discData && window._discData.models) || []).find(x => x.id === id);
+  if (!d) return;
+  const meta = d.meta || {};
+  // Upstream prices are USD per token; the router stores USD per 1K tokens.
+  const per1k = (v) => v ? Number((v * 1000).toPrecision(6)) : 0;
+  window._discDialogProvider = d.provider_name;
+  openModal(`
+    <h2>Add Discovered Model</h2>
+    <div class="field"><label>Upstream model</label><div style="font-size:13px">${esc(d.provider_name)} · <code>${esc(d.model_id)}</code> · ${_discDetailsHtml(meta)}</div></div>
+    <div class="field"><label>Model ID (exposed to users)</label><input id="dModelId" value="${_escAttr(d.model_id)}" oninput="_discModelIdChanged()"><div id="dModelIdNote" style="font-size:12px;margin-top:6px;line-height:1.6"></div></div>
+    <div id="dModelOwnFields">
+      <div class="field"><label>Display Name</label><input id="dModelName" value="${_escAttr(d.display_name || d.model_id)}"></div>
+      <div class="field"><label>Input Price / 1K tokens ($)</label><input id="dModelInputPrice" type="number" step="any" value="${per1k(meta.inputPricePerToken)}"></div>
+      <div class="field"><label>Output Price / 1K tokens ($)</label><input id="dModelOutputPrice" type="number" step="any" value="${per1k(meta.outputPricePerToken)}"></div>
+      <div class="field" style="display:flex;gap:16px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="dModelTools" style="width:16px;height:16px"> Supports Tools</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="dModelVision" style="width:16px;height:16px"> Supports Vision</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="dModelJson" style="width:16px;height:16px"> Supports JSON Mode</label>
+      </div>
+      <div class="field"><label>Auto Tier (for <code>model="auto"</code>)</label><select id="dModelTier"><option value="">Not in the auto pool</option><option value="heavy">heavy — planning / hard tasks</option><option value="light">light — execution / simple tasks</option></select></div>
+    </div>
+    <div id="dModelError" style="color:var(--accent-red);font-size:13px"></div>
+    <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="confirmDiscoveredModel('${d.id}')">Add model</button></div>
+  `);
+  _discModelIdChanged();
+}
+
+async function confirmDiscoveredModel(id) {
+  const errEl = document.getElementById('dModelError');
+  try {
+    const body = {
+      model_id: document.getElementById('dModelId').value.trim(),
+      display_name: document.getElementById('dModelName').value.trim(),
+      input_price_per_1k: parseFloat(document.getElementById('dModelInputPrice').value) || 0,
+      output_price_per_1k: parseFloat(document.getElementById('dModelOutputPrice').value) || 0,
+      supports_tools: document.getElementById('dModelTools').checked,
+      supports_vision: document.getElementById('dModelVision').checked,
+      supports_json_mode: document.getElementById('dModelJson').checked,
+      tier: document.getElementById('dModelTier').value || null,
+    };
+    const res = await api(`/admin/model-discovery/${id}/confirm`, { method: 'POST', body: JSON.stringify(body) });
+    if (res.error) { if (errEl) errEl.textContent = res.error.message; return; }
+    closeModal();
+    renderModels();
+  } catch (e) {
+    if (errEl) errEl.textContent = 'Request failed';
+  }
+}
+
+async function setDiscoveredIgnored(id, ignored) {
+  await api(`/admin/model-discovery/${id}/${ignored ? 'ignore' : 'unignore'}`, { method: 'POST' });
   renderModels();
 }
 
@@ -1536,17 +1801,20 @@ async function renderRoutes() {
           <code style="font-size:15px;font-weight:600;background:none;padding:0;color:var(--accent-blue)">${esc(r.model_id)}</code>
           <div style="display:flex;align-items:center;gap:10px">
             ${statusBadge(r.is_active)}
+            <button class="btn sm" onclick="showEditRouteModal('${r.id}')">Edit</button>
+            <button class="btn sm" onclick="toggleRoute('${r.id}', ${r.is_active ? 'true' : 'false'})">${r.is_active ? 'Disable' : 'Enable'}</button>
             <button class="btn sm danger" onclick="deleteRoute('${r.id}')">Delete</button>
           </div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           ${r.entries.map((e, i) => `
-            <div class="route-entry">
+            <div class="route-entry" ${e.is_active ? '' : 'style="opacity:0.5"'}>
               <span class="tag ${i === 0 ? 'primary' : 'fallback'}">${i === 0 ? 'Primary' : 'Fallback ' + i}</span>
               <span style="color:var(--text-muted)">&rarr;</span>
               <span>${esc(e.provider_name)}</span>
               <span style="color:var(--text-muted)">/</span>
               <span style="color:var(--text-primary)">${esc(e.provider_model_id)}</span>
+              ${e.is_active ? '' : '<span class="tag fallback">off</span>'}
             </div>
           `).join('')}
         </div>
@@ -1570,6 +1838,7 @@ async function showCreateRouteModal() {
       </div>
     </div>
     <button class="btn sm" onclick="addRouteEntry()" style="margin:12px 0">+ Add Entry</button>
+    <div id="mRouteError" style="color:var(--accent-red);font-size:13px"></div>
     <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="createRoute()">Create</button></div>
   `);
 }
@@ -1593,13 +1862,152 @@ async function createRoute() {
     provider_model_id: modelInputs[i].value,
   })).filter(e => e.provider_model_id);
 
-  await api('/admin/routes', { method: 'POST', body: JSON.stringify({ model_id, entries }) });
+  const errEl = document.getElementById('mRouteError');
+  if (!model_id.trim()) { if (errEl) errEl.textContent = 'Fill in the model id.'; return; }
+  if (!entries.length) { if (errEl) errEl.textContent = 'Add at least one entry with a provider model id.'; return; }
+  const res = await api('/admin/routes', { method: 'POST', body: JSON.stringify({ model_id: model_id.trim(), entries }) });
+  if (res.error) { if (errEl) errEl.textContent = res.error.message; return; }
   closeModal(); renderRoutes();
 }
 
 async function deleteRoute(id) {
   if (!confirm('Delete this route?')) return;
   await api(`/admin/routes/${id}`, { method: 'DELETE' });
+  renderRoutes();
+}
+
+// ==================== Route editing ====================
+// The dialog keeps its own copy of the route; every change updates the copy and
+// the entry table is redrawn from it. Row order is the fallback order.
+let _routeEdit = null;
+const _routeFieldStyle = 'padding:6px 10px;background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:var(--radius-sm);color:var(--text-primary);font-size:13px';
+
+async function showEditRouteModal(id) {
+  const [routeData, provData, discData] = await Promise.all([
+    api('/admin/routes'), api('/admin/providers'), api('/admin/model-discovery').catch(() => null),
+  ]);
+  const r = (routeData.routes || []).find(x => x.id === id);
+  if (!r) return;
+  // upstream ids each provider listed, offered as suggestions for an entry's model id
+  const upstream = {};
+  for (const d of (discData && discData.models) || []) {
+    (upstream[d.provider_id] = upstream[d.provider_id] || []).push(d.model_id);
+  }
+  _routeEdit = {
+    id: r.id,
+    model_id: r.model_id,
+    providers: provData.providers || [],
+    upstream,
+    entries: [...r.entries].sort((a, b) => a.priority - b.priority)
+      .map(e => ({ provider_id: e.provider_id, provider_model_id: e.provider_model_id, is_active: !!e.is_active })),
+  };
+  openModal(`
+    <h2>Edit Route: <code>${esc(r.model_id)}</code></h2>
+    <div class="field"><label>Display Name</label><input id="rEditName" value="${_escAttr(r.display_name || r.model_id)}"></div>
+    <div class="field"><label>Active</label><select id="rEditActive"><option value="1" ${r.is_active ? 'selected' : ''}>Yes</option><option value="0" ${r.is_active ? '' : 'selected'}>No</option></select></div>
+    <p style="color:var(--text-muted);font-size:12px;margin-bottom:8px">Entries are tried top to bottom: the first is the primary, the rest are fallbacks. A switched-off entry is skipped.</p>
+    <div class="table-wrap" style="padding:2px;max-height:50vh;overflow:auto">
+      <table style="font-size:13px">
+        <tr><th>#</th><th>Provider</th><th>Provider Model</th><th>On</th><th></th></tr>
+        <tbody id="rEditEntries"></tbody>
+      </table>
+    </div>
+    <button class="btn sm" onclick="_routeEntryAdd()" style="margin:12px 0">+ Add entry</button>
+    <div id="rEditError" style="color:var(--accent-red);font-size:13px"></div>
+    <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="saveRoute()">Save</button></div>
+  `);
+  _renderRouteEntries();
+}
+
+function _renderRouteEntries() {
+  const e = _routeEdit;
+  const body = document.getElementById('rEditEntries');
+  if (!e || !body) return;
+  body.innerHTML = e.entries.map((x, i) => {
+    const known = e.providers.some(p => p.id === x.provider_id);
+    const options = e.providers.map(p => `<option value="${p.id}" ${p.id === x.provider_id ? 'selected' : ''}>${esc(p.name)}${p.is_active ? '' : ' (off)'}</option>`).join('')
+      + (known ? '' : `<option value="${_escAttr(x.provider_id)}" selected>(removed provider)</option>`);
+    const suggestions = e.upstream[x.provider_id] || [];
+    return `<tr>
+      <td style="color:var(--text-muted)">${i + 1}</td>
+      <td><select onchange="_routeEntrySet(${i}, 'provider_id', this.value)" style="${_routeFieldStyle}">${options}</select></td>
+      <td><input list="rEditList${i}" value="${_escAttr(x.provider_model_id)}" placeholder="upstream model id" style="${_routeFieldStyle};min-width:220px" onchange="_routeEntrySet(${i}, 'provider_model_id', this.value)">
+        <datalist id="rEditList${i}">${suggestions.map(id => `<option value="${_escAttr(id)}"></option>`).join('')}</datalist></td>
+      <td><input type="checkbox" ${x.is_active ? 'checked' : ''} onchange="_routeEntrySet(${i}, 'is_active', this.checked)"></td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" title="Move up" onclick="_routeEntryMove(${i}, -1)" ${i === 0 ? 'disabled' : ''}>&uarr;</button>
+        <button class="btn sm" title="Move down" onclick="_routeEntryMove(${i}, 1)" ${i === e.entries.length - 1 ? 'disabled' : ''}>&darr;</button>
+        <button class="btn sm danger" title="Remove" onclick="_routeEntryRemove(${i})">&times;</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function _routeEntrySet(i, key, value) {
+  const x = _routeEdit && _routeEdit.entries[i];
+  if (!x) return;
+  x[key] = value;
+  // another provider serves other upstream ids: start the model id over
+  if (key === 'provider_id') { x.provider_model_id = ''; _renderRouteEntries(); }
+}
+
+function _routeEntryAdd() {
+  if (!_routeEdit) return;
+  const first = _routeEdit.providers[0];
+  _routeEdit.entries.push({ provider_id: first ? first.id : '', provider_model_id: '', is_active: true });
+  _renderRouteEntries();
+}
+
+function _routeEntryRemove(i) {
+  if (!_routeEdit) return;
+  _routeEdit.entries.splice(i, 1);
+  _renderRouteEntries();
+}
+
+function _routeEntryMove(i, dir) {
+  if (!_routeEdit) return;
+  const a = _routeEdit.entries;
+  const j = i + dir;
+  if (j < 0 || j >= a.length) return;
+  [a[i], a[j]] = [a[j], a[i]];
+  _renderRouteEntries();
+}
+
+async function saveRoute() {
+  const e = _routeEdit;
+  if (!e) return;
+  const errEl = document.getElementById('rEditError');
+  const fail = (msg) => { if (errEl) errEl.textContent = msg; };
+  if (!e.entries.length) return fail('A route needs at least one entry.');
+  for (let i = 0; i < e.entries.length; i++) {
+    const x = e.entries[i];
+    if (!x.provider_id) return fail(`Entry ${i + 1}: choose a provider.`);
+    if (!String(x.provider_model_id || '').trim()) return fail(`Entry ${i + 1}: fill in the provider model id.`);
+  }
+  // the row order becomes the priority, in steps that leave room in between
+  const body = {
+    display_name: document.getElementById('rEditName').value.trim() || e.model_id,
+    is_active: document.getElementById('rEditActive').value === '1',
+    entries: e.entries.map((x, i) => ({
+      provider_id: x.provider_id,
+      provider_model_id: String(x.provider_model_id).trim(),
+      priority: i * 10,
+      is_active: x.is_active !== false,
+    })),
+  };
+  try {
+    const res = await api(`/admin/routes/${e.id}`, { method: 'PUT', body: JSON.stringify(body) });
+    if (res.error) return fail(res.error.message);
+    closeModal();
+    renderRoutes();
+  } catch (err) {
+    fail('Request failed');
+  }
+}
+
+async function toggleRoute(id, active) {
+  const res = await api(`/admin/routes/${id}`, { method: 'PUT', body: JSON.stringify({ is_active: !active }) });
+  if (res.error) { alert(res.error.message); return; }
   renderRoutes();
 }
 
@@ -1630,8 +2038,37 @@ async function renderQuality() {
             ${configData.available_strategies.map(s => `<option value="${s}" ${s === configData.default_strategy ? 'selected' : ''}>${s}</option>`).join('')}
           </select>
         </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px">Heavy tasks: order by</label>
+          <select id="strategyHeavy" style="padding:8px 14px;background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:var(--radius-sm);color:var(--text-primary);font-size:13px;min-width:140px;cursor:pointer">
+            <option value="" ${configData.strategy_heavy_set ? '' : 'selected'}>same as default</option>
+            ${configData.available_strategies.map(s => `<option value="${s}" ${configData.strategy_heavy_set && s === configData.strategy_heavy ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px">Light tasks: order by</label>
+          <select id="strategyLight" style="padding:8px 14px;background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:var(--radius-sm);color:var(--text-primary);font-size:13px;min-width:140px;cursor:pointer">
+            <option value="" ${configData.strategy_light_set ? '' : 'selected'}>same as default</option>
+            ${configData.available_strategies.map(s => `<option value="${s}" ${configData.strategy_light_set && s === configData.strategy_light ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+        </div>
         <button class="btn primary" onclick="saveRoutingConfig()">Save</button>
       </div>
+      <div style="display:flex;gap:24px;align-items:center;flex-wrap:wrap;margin-top:14px;font-size:13px">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="heavyToLight" ${configData.heavy_to_light ? 'checked' : ''} style="width:16px;height:16px;cursor:pointer">
+          heavy 任务在 heavy 模型都失败后，可以降到 light 模型
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="lightToHeavy" ${configData.light_to_heavy ? 'checked' : ''} style="width:16px;height:16px;cursor:pointer">
+          light 任务在 light 模型都失败（或都放不下）后，可以升到 heavy 模型
+        </label>
+      </div>
+      <p style="font-size:12px;color:var(--text-muted);margin-top:12px;line-height:1.6">
+        <code>model="auto"</code> 把请求分成两档：规划、架构、疑难排查属于 <strong>heavy</strong>，按既定方案执行、机械修改属于 <strong>light</strong>；拿不准的一律按 heavy。
+        先在本档里按 Models 页的 Order 列选第一个模型（Order 相同按名字）；首选模型先在它自己的路由里按 provider 优先级尝试，都失败才换本档的下一个模型。
+        上下文放不下的模型会被跳过（Window 列）。agent 流量建议保持 <code>priority</code>：顺序固定，同一会话不会中途换模型。
+      </p>
     </div>
 
     <div class="card glass-static" style="padding:24px;margin-bottom:24px">
@@ -1646,6 +2083,12 @@ async function renderQuality() {
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="previewJson" style="width:16px;height:16px;cursor:pointer"> JSON Mode
         </label>
+        <select id="previewTier" style="padding:8px 14px;background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:var(--radius-sm);color:var(--text-primary);font-size:13px;min-width:160px;cursor:pointer" title="Task tier to preview">
+          <option value="">No tier (whole pool)</option>
+          <option value="heavy">Heavy task</option>
+          <option value="light">Light task</option>
+        </select>
+        <input type="number" id="previewTokens" min="0" step="1000" placeholder="Context (tokens)" title="Pretend the request is this big: models with a smaller window are skipped" style="padding:8px 14px;background:var(--glass-bg);border:1px solid var(--glass-border);border-radius:var(--radius-sm);color:var(--text-primary);font-size:13px;min-width:150px">
         <button class="btn" onclick="runAutoPreview()">Preview</button>
       </div>
       <div id="previewResult"></div>
@@ -1674,10 +2117,19 @@ async function renderQuality() {
 }
 
 async function saveRoutingConfig() {
-  const autoEnabled = document.getElementById('autoEnabled').checked;
-  const defaultStrategy = document.getElementById('defaultStrategy').value;
-  await api('/admin/routing/config', { method: 'PUT', body: JSON.stringify({ auto_enabled: autoEnabled, default_strategy: defaultStrategy }) });
-  alert('Routing config saved');
+  const res = await api('/admin/routing/config', {
+    method: 'PUT',
+    body: JSON.stringify({
+      auto_enabled: document.getElementById('autoEnabled').checked,
+      default_strategy: document.getElementById('defaultStrategy').value,
+      // '' = this tier follows the default strategy
+      strategy_heavy: document.getElementById('strategyHeavy').value,
+      strategy_light: document.getElementById('strategyLight').value,
+      heavy_to_light: document.getElementById('heavyToLight').checked,
+      light_to_heavy: document.getElementById('lightToHeavy').checked,
+    }),
+  });
+  alert(res.error ? res.error.message : 'Routing config saved');
 }
 
 async function runAutoPreview() {
@@ -1686,24 +2138,39 @@ async function runAutoPreview() {
   const tools = document.getElementById('previewTools').checked ? '1' : '0';
   const vision = document.getElementById('previewVision').checked ? '1' : '0';
   const jsonMode = document.getElementById('previewJson').checked ? '1' : '0';
-  const data = await api(`/admin/routing/auto-preview?tools=${tools}&vision=${vision}&json_mode=${jsonMode}`);
-  if (!data.selected) { el.innerHTML = '<div class="empty">No matching models</div>'; return; }
+  const tier = document.getElementById('previewTier').value;
+  const tokens = parseInt(document.getElementById('previewTokens').value, 10);
+  const context = Number.isFinite(tokens) && tokens > 0 ? '&context_tokens=' + tokens : '';
+  const data = await api(`/admin/routing/auto-preview?tools=${tools}&vision=${vision}&json_mode=${jsonMode}${tier ? '&tier=' + tier : ''}${context}`);
+  if (data.error) { el.innerHTML = `<div class="empty">${esc(data.error.message)}</div>`; return; }
+  // what the request size and the cross-over switches decided
+  const notes = (data.notes || []).slice();
+  if (tier && data.policy) {
+    const canCross = tier === 'heavy' ? data.policy.heavyToLight : data.policy.lightToHeavy;
+    notes.push(canCross ? '本档的模型都失败后，会继续尝试另一档的模型' : '本档的模型都失败后就结束，不会用另一档的模型');
+  }
+  const notesHtml = notes.length ? `<div style="font-size:12px;color:var(--accent-yellow);margin-bottom:10px;line-height:1.6">${notes.map(esc).join('<br>')}</div>` : '';
+  if (!data.selected) { el.innerHTML = `${notesHtml}<div class="empty">No matching models</div>`; return; }
   const caps = [];
   if (data.capabilities.requiresTools) caps.push('tools');
   if (data.capabilities.requiresVision) caps.push('vision');
   if (data.capabilities.requiresJsonMode) caps.push('json_mode');
   el.innerHTML = `
     <div style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
-      Strategy: <strong>${data.strategy}</strong> &nbsp;|&nbsp; Capabilities: ${caps.length ? caps.join(', ') : 'none'} &nbsp;|&nbsp; ${data.matching_models}/${data.total_active_models} models match
+      Strategy: <strong>${esc(data.strategy)}</strong> &nbsp;|&nbsp; Tier: <strong>${data.tier || 'none'}</strong> &nbsp;|&nbsp; Context: <strong>${data.context_tokens ? fmtM(data.context_tokens) + ' tokens' : 'not considered'}</strong> &nbsp;|&nbsp; Capabilities: ${caps.length ? caps.join(', ') : 'none'} &nbsp;|&nbsp; ${data.matching_models}/${data.total_active_models} models match
     </div>
+    ${notesHtml}
     <div class="table-wrap" style="padding:2px">
       <table style="font-size:13px">
-        <tr><th>#</th><th>Model</th><th>Provider</th><th>Quality</th><th>Cost/1K</th><th>Latency P50</th></tr>
+        <tr><th>#</th><th>Model</th><th>Provider</th><th>Tier</th><th title="Position within the tier">Order</th><th title="Context window in tokens">Window</th><th>Quality</th><th>Cost/1K</th><th>Latency P50</th></tr>
         ${data.candidates.map((m, i) => `
           <tr style="${i === 0 ? 'background:rgba(0,212,255,0.06)' : ''}">
             <td>${i === 0 ? '<span style="color:var(--accent-blue);font-weight:700">1st</span>' : i + 1}</td>
             <td><code>${esc(m.modelId)}</code></td>
             <td>${esc(m.providerName)}</td>
+            <td>${m.tier ? `<span class="tier-badge ${m.tier}">${m.tier}</span>` : '-'}</td>
+            <td>${m.tierRank ?? 100}</td>
+            <td style="color:var(--text-muted)">${m.contextWindow !== null && m.contextWindow !== undefined ? fmtM(m.contextWindow) : '-'}</td>
             <td style="font-weight:600">${m.qualityScore}</td>
             <td>$${m.blendedCost.toFixed(4)}</td>
             <td>${m.latencyP50 !== null ? m.latencyP50 + 'ms' : '-'}</td>
@@ -1786,12 +2253,14 @@ function _usageBuildParams(page) {
   const filterDateFrom = window._usageFilterDateFrom || '';
   const filterDateTo = window._usageFilterDateTo || '';
   const filterLatency = window._usageFilterLatency || '';
+  const filterTier = window._usageFilterTier || '';
   if (filterUser) params.set('user_id', filterUser);
   if (filterProvider) params.set('provider', filterProvider);
   if (filterStatus) params.set('status', filterStatus);
   if (filterDateFrom) params.set('date_from', filterDateFrom);
   if (filterDateTo) params.set('date_to', filterDateTo);
   if (filterLatency) params.set('min_latency', filterLatency);
+  if (filterTier) params.set('route_tier', filterTier);
   params.set('page', page);
   return params;
 }
@@ -1808,6 +2277,8 @@ function _usageRenderRows(data, page) {
     // cache_read are tokens served from cache (often free/cheap at the
     // provider), input_tokens is the full prompt size.
     const cachePct = l.input_tokens > 0 ? Math.round(100 * cacheRead / l.input_tokens) : 0;
+    // model "auto": which tier was picked, by which signal, and why
+    const routeText = l.route_tier ? `auto → ${l.route_tier}（${({ heuristic: '启发式', inherited: '沿用本会话', default: '默认' })[l.route_source] || l.route_source || ''}）：${l.route_reason || ''}` : '';
     return `
     <tr>
       <td style="white-space:nowrap;font-size:12px">${fmtBeijing(l.created_at)}</td>
@@ -1820,7 +2291,7 @@ function _usageRenderRows(data, page) {
       <td>${fmtTtft(l.ttft_ms)}</td>
       <td>${cacheRead > 0 ? `<span style="color:var(--accent-blue,#3af)" title="cache hit: ${fmtNum(cacheRead)} of ${fmtNum(l.input_tokens)} input tokens (creation: ${fmtNum(cacheCreate)})">${cachePct}%</span>` : '<span style="color:var(--text-secondary)">-</span>'}</td>
       <td><span class="badge ${l.status}">${l.status}</span></td>
-      <td style="font-size:12px;color:${l.status === 'error' ? 'var(--accent-red,#f44)' : l.status === 'cancelled' ? 'var(--accent-yellow,#fa0)' : 'var(--text-secondary)'};max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(l.error_message || '')}">${l.error_message ? esc(l.error_message.split(';')[0].trim().slice(0, 80)) : '-'}</td>
+      <td style="font-size:12px;color:${l.status === 'error' ? 'var(--accent-red,#f44)' : l.status === 'cancelled' ? 'var(--accent-yellow,#fa0)' : 'var(--text-secondary)'};max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(routeText ? routeText + (l.error_message ? '\n' + l.error_message : '') : (l.error_message || ''))}">${l.route_tier ? `<span class="tier-badge ${l.route_tier}" style="margin-right:6px" title="${esc(routeText)}">${l.route_tier}</span>` : ''}${l.error_message ? esc(l.error_message.split(';')[0].trim().slice(0, 80)) : (routeText ? esc(routeText.slice(0, 80)) : '-')}</td>
     </tr>
   `;}).join('');
   const emptyEl = document.getElementById('usageEmpty');
@@ -1884,6 +2355,7 @@ async function renderUsage(page = 1) {
   const filterDateFrom = window._usageFilterDateFrom || '';
   const filterDateTo = window._usageFilterDateTo || '';
   const filterLatency = window._usageFilterLatency || '';
+  const filterTier = window._usageFilterTier || '';
 
   c.innerHTML = `
     <div class="header"><h1>Usage Logs</h1><div style="display:flex;align-items:center;gap:8px">
@@ -1904,6 +2376,11 @@ async function renderUsage(page = 1) {
         <option value="success" ${filterStatus === 'success' ? 'selected' : ''}>Success</option>
         <option value="error" ${filterStatus === 'error' ? 'selected' : ''}>Error</option>
         <option value="cancelled" ${filterStatus === 'cancelled' ? 'selected' : ''}>Cancelled</option>
+      </select>
+      <select id="filterTier" style="min-width:130px" onchange="window._usageFilterTier=this.value;renderUsage(1)">
+        <option value="">All Tiers</option>
+        <option value="heavy" ${filterTier === 'heavy' ? 'selected' : ''}>auto · heavy</option>
+        <option value="light" ${filterTier === 'light' ? 'selected' : ''}>auto · light</option>
       </select>
       <input type="text" id="usageDateFrom" placeholder="From date" style="min-width:140px" value="${esc(filterDateFrom)}">
       <span style="color:var(--text-muted)">~</span>
